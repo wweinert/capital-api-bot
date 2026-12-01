@@ -1,133 +1,109 @@
-const HOUR_MS = 60 * 60_000;
-const LAST_SIGNAL_HOUR_UTC = 7;
-const MAX_H1_BODY_ATR = 0.75;
-
 class Strategy {
-    getSignal(context) {
-        const { symbol, indicators, candles } = context;
+    #accumulationBars = 6;
+    #maxManipulationBars = 3;
+    #maxRangeAtr = 3;
 
-        const rows = candles?.h1;
-        const prev = rows?.at(-2);
-        const last = rows?.at(-1);
-        const atr = Number(indicators?.h1?.atr);
-        const ema20 = Number(indicators?.h1?.ema20);
-        const ema50 = Number(indicators?.h1?.ema50);
-        const prevOpen = Number(prev?.open);
-        const prevClose = Number(prev?.close);
-        const lastOpen = Number(last?.open);
-        const lastClose = Number(last?.close);
+    // Accumulation: a compact range formed before the sweep.
+    detectAccumulation(candles, atr) {
+        if (candles.length !== this.#accumulationBars || !(atr > 0)) return null;
 
-        if (!prev || !last || !(atr > 0) || ![ema20, ema50, prevOpen, prevClose, lastOpen, lastClose].every(Number.isFinite)) {
-            return { symbol, signal: null };
-        }
+        const high = Math.max(...candles.map((candle) => candle.high));
+        const low = Math.min(...candles.map((candle) => candle.low));
+        const width = high - low;
 
-        const decisionTime = Date.parse(last.timestamp) + HOUR_MS;
-        const bodyAtr = Math.abs(lastClose - lastOpen) / atr;
-
-        if (!Number.isFinite(decisionTime) || new Date(decisionTime).getUTCHours() > LAST_SIGNAL_HOUR_UTC || bodyAtr > MAX_H1_BODY_ATR) {
-            return { symbol, signal: null };
-        }
-
-        const { waveDirection } = this.detectWave(symbol, indicators, candles);
-        const bullish = waveDirection === "bullish" && ema20 >= ema50 && prevClose < prevOpen && lastClose > lastOpen;
-        const bearish = waveDirection === "bearish" && ema20 <= ema50 && prevClose > prevOpen && lastClose < lastOpen;
-
-        return { symbol, signal: bullish ? "bullish" : bearish ? "bearish" : null };
-    }
-
-    detectWave(symbol, indicators, candles) {
-        const waveDirections = [];
-
-        const setups = [
-            {
-                rows: candles?.m5,
-                atr: indicators?.m5?.atr,
-                lookback: 24,
-                pivotWindow: 12,
-                breakBars: 3,
-                bodyAtr: 0.1,
-                closeAt: 0.6,
-                keepBars: 12,
-            },
-            {
-                rows: candles?.m15,
-                atr: indicators?.m15?.atr,
-                lookback: 4,
-                pivotWindow: 4,
-                breakBars: 1,
-                bodyAtr: 0.2,
-                closeAt: 0.55,
-                keepBars: 4,
-            },
-        ];
-
-        for (const setup of setups) {
-            const rows = setup.rows;
-            const atr = Number(setup.atr);
-
-            if (!Array.isArray(rows) || rows.length < setup.lookback + setup.pivotWindow + 2 || !(atr > 0)) {
-                continue;
-            }
-
-            const oldestSignal = Math.max(setup.lookback + setup.pivotWindow, rows.length - setup.keepBars);
-
-            for (let i = rows.length - 1; i >= oldestSignal; i--) {
-                const candle = rows[i];
-                const open = Number(candle.open);
-                const high = Number(candle.high);
-                const low = Number(candle.low);
-                const close = Number(candle.close);
-                const range = high - low;
-
-                if (![open, high, low, close].every(Number.isFinite) || range <= 0 || Math.abs(close - open) < atr * setup.bodyAtr) {
-                    continue;
-                }
-
-                const direction =
-                    close > open && (close - low) / range >= setup.closeAt ? "BUY" : close < open && (high - close) / range >= setup.closeAt ? "SELL" : null;
-
-                if (!direction) continue;
-
-                let hasRecentExtreme = false;
-
-                for (let pivot = i; pivot >= i - setup.pivotWindow && !hasRecentExtreme; pivot--) {
-                    let priorExtreme = direction === "BUY" ? Infinity : -Infinity;
-
-                    for (let j = pivot - setup.lookback; j < pivot; j++) {
-                        const price = direction === "BUY" ? rows[j].low : rows[j].high;
-
-                        priorExtreme = direction === "BUY" ? Math.min(priorExtreme, price) : Math.max(priorExtreme, price);
-                    }
-
-                    hasRecentExtreme = direction === "BUY" ? rows[pivot].low <= priorExtreme : rows[pivot].high >= priorExtreme;
-                }
-
-                if (!hasRecentExtreme) continue;
-
-                let structureLevel = direction === "BUY" ? -Infinity : Infinity;
-
-                for (let j = i - setup.breakBars; j < i; j++) {
-                    structureLevel = direction === "BUY" ? Math.max(structureLevel, rows[j].high) : Math.min(structureLevel, rows[j].low);
-                }
-
-                const structureBroken = direction === "BUY" ? close > structureLevel : close < structureLevel;
-
-                if (!structureBroken) continue;
-
-                waveDirections.push(direction);
-
-                break;
-            }
-        }
-
-        const waveDirection = waveDirections.length === setups.length && waveDirections.every((direction) => direction === waveDirections[0])
-            ? waveDirections[0]
-            : null;
+        if (width <= 0 || width > atr * this.#maxRangeAtr) return null;
 
         return {
-            symbol,
-            waveDirection: waveDirection === "BUY" ? "bullish" : waveDirection === "SELL" ? "bearish" : null,
+            high,
+            low,
+            width,
+            structureHigh: Math.max(...candles.slice(-3).map((candle) => candle.high)),
+            structureLow: Math.min(...candles.slice(-3).map((candle) => candle.low)),
         };
+    }
+
+    // Manipulation: sweep one boundary, then close back inside within three bars.
+    detectManipulation(candles, accumulation) {
+        const first = candles[0];
+        const sweptLow = first.low < accumulation.low;
+        const sweptHigh = first.high > accumulation.high;
+
+        if (sweptLow === sweptHigh) return null;
+
+        const depth = sweptLow ? accumulation.low - first.low : first.high - accumulation.high;
+        if (depth < accumulation.width * 0.05) return null;
+
+        let extreme = sweptLow ? first.low : first.high;
+
+        for (let i = 0; i < candles.length; i++) {
+            const candle = candles[i];
+            if (sweptLow ? candle.high > accumulation.high : candle.low < accumulation.low) return null;
+
+            extreme = sweptLow ? Math.min(extreme, candle.low) : Math.max(extreme, candle.high);
+
+            if (candle.close > accumulation.low && candle.close < accumulation.high) {
+                return { direction: sweptLow ? "bullish" : "bearish", extreme, reclaimIndex: i };
+            }
+        }
+
+        return null;
+    }
+
+    // Distribution: the first strong close through the pre-sweep structure.
+    detectDistribution(candles, accumulation, manipulation) {
+        const bullish = manipulation.direction === "bullish";
+        const structureLevel = bullish ? accumulation.structureHigh : accumulation.structureLow;
+
+        for (let i = manipulation.reclaimIndex + 1; i < candles.length; i++) {
+            const candle = candles[i];
+            if (bullish ? candle.low < manipulation.extreme : candle.high > manipulation.extreme) return null;
+
+            const body = bullish ? candle.close - candle.open : candle.open - candle.close;
+            const breaksStructure = bullish ? candle.close > structureLevel : candle.close < structureLevel;
+            const strongBody = body >= accumulation.width * 0.1 && body >= (candle.high - candle.low) * 0.6;
+
+            if (breaksStructure && strongBody) {
+                return i === candles.length - 1 ? manipulation.direction : null;
+            }
+        }
+
+        return null;
+    }
+
+    getSignal({ symbol, indicators, candles } = {}) {
+        const result = { symbol, signal: null };
+        const history = candles?.h1;
+        const atr = Number(indicators?.h1?.atr);
+
+        if (!Array.isArray(history) || history.length < this.#accumulationBars + 2 || !Number.isFinite(atr) || atr <= 0) return result;
+
+        const rows = history.slice(-(this.#accumulationBars + this.#maxManipulationBars + 1));
+
+        for (let i = 0; i < rows.length; i++) {
+            const candle = rows[i];
+            if (
+                !candle ||
+                ![candle.open, candle.high, candle.low, candle.close].every(Number.isFinite) ||
+                candle.low > Math.min(candle.open, candle.close) ||
+                candle.high < Math.max(candle.open, candle.close) ||
+                !Number.isFinite(Date.parse(candle.timestamp))
+            )
+                return result;
+            if (i > 0 && Date.parse(candle.timestamp) - Date.parse(rows[i - 1].timestamp) !== 3_600_000) return result;
+        }
+
+        for (let sweep = this.#accumulationBars; sweep < rows.length - 1; sweep++) {
+            const accumulation = this.detectAccumulation(rows.slice(sweep - this.#accumulationBars, sweep), atr);
+            if (!accumulation) continue;
+
+            const manipulation = this.detectManipulation(rows.slice(sweep, -1), accumulation);
+            if (!manipulation) continue;
+
+            const signal = this.detectDistribution(rows.slice(sweep), accumulation, manipulation);
+            if (signal) return { symbol, signal };
+        }
+
+        return result;
     }
 }
 
