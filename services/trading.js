@@ -1,13 +1,15 @@
-import { TRADING, ANALYSIS } from "../config.js";
-import { placeOrder, placePosition, updateTrailingStop, getHistorical } from "../api.js";
-const { FOREX_MIN_SIZE, RISK_PER_TRADE } = TRADING;
-
-const RSI_CONFIG = {
-    OVERBOUGHT: 70,
-    OVERSOLD: 30,
-    EXIT_OVERBOUGHT: 65,
-    EXIT_OVERSOLD: 35,
-}; // Added missing properties
+import { TRADING, ANALYSIS, RISK } from "../config.js";
+import {
+    placePosition,
+    updateTrailingStop,
+    getHistorical,
+    enableTrailingStop,
+    getOpenPositions,
+    getAccountInfo,
+    getMarketDetails,
+    getDealConfirmation,
+} from "../api.js";
+const { RISK_PER_TRADE } = TRADING;
 
 const AUTORESEARCH_ENTRY_PROFILE = {
     id: "candidate_25881",
@@ -22,7 +24,6 @@ const AUTORESEARCH_ENTRY_PROFILE = {
     stopAtrMultiplier: 2.43,
     rewardRisk: 2.4,
     marginUse: 0.9,
-    leverage: 30,
 };
 
 class TradingService {
@@ -34,6 +35,7 @@ class TradingService {
         this.virtualBalance = 10000;
         this.virtualPositions = [];
         this.orderAttempts = new Map();
+        this.processingPrice = false;
     }
 
     setAccountBalance(balance) {
@@ -53,7 +55,7 @@ class TradingService {
     }
 
     validatePrices(bid, ask, symbol) {
-        if (typeof bid !== "number" || typeof ask !== "number" || isNaN(bid) || isNaN(ask)) {
+        if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
             console.error(`[PriceValidation] Invalid prices for ${symbol}. Bid: ${bid}, Ask: ${ask}`);
             return false;
         }
@@ -148,6 +150,7 @@ class TradingService {
     async executeTrade(signal, symbol, bid, ask, indicators = {}) {
         console.log(`\n🎯 ${symbol} ${signal.toUpperCase()} signal generated!`);
         const params = await this.calculateTradeParameters(signal, symbol, bid, ask, indicators);
+        if (!params.size) return;
         // this.logTradeParameters(signal, params.size, params.stopLossPrice, params.takeProfitPrice, params.stopLossPips);
         try {
             await this.executePosition(signal, symbol, params);
@@ -164,7 +167,7 @@ class TradingService {
         const stopLossPrice = signal === "buy" ? price - stopLossDistance : price + stopLossDistance;
         const takeProfitDistance = AUTORESEARCH_ENTRY_PROFILE.rewardRisk * stopLossDistance;
         const takeProfitPrice = signal === "buy" ? price + takeProfitDistance : price - takeProfitDistance;
-        const size = this.positionSize(this.accountBalance, price, stopLossDistance, symbol);
+        const size = await this.positionSize(price, stopLossDistance, symbol);
         console.log(`[calculateTradeParameters] Size: ${size}`);
 
         // Trailing stop parameters
@@ -195,16 +198,16 @@ class TradingService {
     }
 
     async executePosition(signal, symbol, params) {
-        const { size, stopLossPrice, takeProfitPrice, trailingStopParams } = params;
+        const { size, stopLossPrice, takeProfitPrice } = params;
         try {
             const position = await placePosition(symbol, signal, size, null, stopLossPrice, takeProfitPrice);
             if (position?.dealReference) {
                 // Fetch and log deal confirmation
-                const { getDealConfirmation } = await import("../api.js");
                 const confirmation = await getDealConfirmation(position.dealReference);
                 if (confirmation.dealStatus !== "ACCEPTED" && confirmation.dealStatus !== "OPEN") {
-                    console.error(`[Order] Not placed: ${confirmation.reason || confirmation.reasonCode}`);
+                    throw new Error(`[Order] Not placed: ${confirmation.reason || confirmation.reasonCode}`);
                 }
+                this.openTrades.push(symbol);
             }
             return position;
         } catch (error) {
@@ -261,9 +264,12 @@ class TradingService {
     }
 
     async processPrice(message, maxOpenTrades) {
+        if (!message || this.processingPrice) return;
+        this.processingPrice = true;
         let symbol = null;
         try {
-            if (!message) return;
+            const positions = await getOpenPositions();
+            this.setOpenTrades(positions.positions.map((position) => position.market.epic));
             const candle = message;
             symbol = candle.symbol || candle.epic;
             console.log(`\n=== Processing ${symbol} ===`);
@@ -276,36 +282,58 @@ class TradingService {
                 console.log(`[ProcessPrice] ${symbol} already has an open position.`);
                 return;
             }
-            // const hour = new Date().getUTCHours();
-            // if (hour < 6 || hour > 22) {
-            //   console.log(`[ProcessPrice] Outside main trading session. Skipping ${symbol}.`);
-            //   return;
-            // }
-            const bid = candle.bid || candle.closePrice?.bid || candle.c || candle.close;
-            const ask = candle.ask || candle.closePrice?.ask || candle.c || candle.close;
+            const hour = new Date().getUTCHours();
+            if (hour < 6 || hour > 22) {
+                console.log(`[ProcessPrice] Outside main trading session. Skipping ${symbol}.`);
+                return;
+            }
+            const bid = candle.bid ?? candle.closePrice?.bid;
+            const ask = candle.ask ?? candle.offer ?? candle.closePrice?.ask;
             if (!this.validatePrices(bid, ask, symbol)) return;
 
-            // --- ADD THIS ---
             const { signal } = await this.generateAndValidateSignal(candle, message, symbol, bid, ask);
             if (signal) {
                 await this.executeTrade(signal, symbol, bid, ask, candle.indicators || {});
             }
-            // ---------------
         } catch (error) {
             console.error(`[ProcessPrice] Error for ${symbol}:`, error);
+        } finally {
+            this.processingPrice = false;
         }
     }
 
-    positionSize(balance, entryPrice, stopLossDistance, symbol) {
-        const maxMargin = balance * AUTORESEARCH_ENTRY_PROFILE.marginUse;
-        let size = Math.floor((maxMargin * AUTORESEARCH_ENTRY_PROFILE.leverage) / entryPrice / 100) * 100;
-        if (size < 100) size = 100;
-        const marginRequired = (size * entryPrice) / AUTORESEARCH_ENTRY_PROFILE.leverage;
-        console.log(`[PositionSize] ${AUTORESEARCH_ENTRY_PROFILE.id} size=${size}, margin=${marginRequired.toFixed(2)}, maxMargin=${maxMargin.toFixed(2)}`);
-        return size;
+    async positionSize(entryPrice, stopLossDistance, symbol) {
+        const [accountData, market] = await Promise.all([getAccountInfo(), getMarketDetails(symbol)]);
+        const account = accountData.accounts[0];
+        const balance = Number(account.balance.balance);
+        const availableMargin = Number(account.balance.available);
+        const minSize = Number(market.dealingRules.minDealSize.value);
+        const sizeStep = Number(market.dealingRules.minSizeIncrement.value);
+        const leverage = 100 / Number(market.instrument.marginFactor);
+        const riskPct = Math.min(RISK_PER_TRADE, RISK.PER_TRADE);
+        const quote = symbol.slice(-3);
+        let quotePerCurrency = 1;
+        if (!account.currency) return 0;
+        if (account.currency !== quote) {
+            const conversion = await getMarketDetails(`${account.currency}${quote}`);
+            quotePerCurrency = (Number(conversion.snapshot.bid) + Number(conversion.snapshot.offer)) / 2;
+        }
+        if (
+            market.instrument.marginFactorUnit !== "PERCENTAGE" ||
+            ![balance, availableMargin, entryPrice, stopLossDistance, minSize, sizeStep, leverage, riskPct, quotePerCurrency].every(
+                (value) => Number.isFinite(value) && value > 0,
+            )
+        )
+            return 0;
+
+        const riskSize = (balance * riskPct * quotePerCurrency) / stopLossDistance;
+        const marginBudget = Math.min(availableMargin, balance / TRADING.MAX_POSITIONS) * AUTORESEARCH_ENTRY_PROFILE.marginUse;
+        const marginSize = (marginBudget * leverage * quotePerCurrency) / entryPrice;
+        const size = Math.floor(Math.min(riskSize, marginSize) / sizeStep) * sizeStep;
+        return size >= minSize ? size : 0;
     }
 
-    // Add pip value determination
+    //  pip value determination
     getPipValue(symbol) {
         return symbol.includes("JPY") ? 0.01 : 0.0001;
     }
@@ -327,6 +355,29 @@ class TradingService {
             buyScore,
             sellScore,
         };
+    }
+
+    async updateTrailingStopIfNeeded(position) {
+        const { symbol, dealId, direction, entryPrice, takeProfit, currentPrice, trailingStop } = position;
+        if ([entryPrice, takeProfit, currentPrice].some((value) => value === null || value === undefined || value === "")) return;
+        const entry = Number(entryPrice);
+        const target = Number(takeProfit);
+        const price = Number(currentPrice);
+
+        if (!symbol || !dealId || trailingStop || !["BUY", "SELL"].includes(direction) || ![entry, target, price].every(Number.isFinite)) return;
+
+        const riskDistance = Math.abs(target - entry) / AUTORESEARCH_ENTRY_PROFILE.rewardRisk;
+        const favorableMove = direction === "BUY" ? price - entry : entry - price;
+
+        if (!(riskDistance > 0) || favorableMove < riskDistance * RISK.DYNAMIC_TRAIL_MIN_R) return;
+
+        const decimals = symbol.includes("JPY") ? 3 : 5;
+        const stopDistance = Number((riskDistance * RISK.DYNAMIC_TRAIL_DISTANCE_R).toFixed(decimals));
+
+        if (!(stopDistance > 0)) return;
+
+        await enableTrailingStop(dealId, stopDistance, target);
+        console.info(`[Trail] ${symbol}: update requested at ${(favorableMove / riskDistance).toFixed(2)}R, distance=${stopDistance}`);
     }
 }
 

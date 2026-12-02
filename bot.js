@@ -3,6 +3,7 @@ import { TRADING, MODE, DEV, ANALYSIS } from "./config.js";
 import webSocketService from "./services/websocket.js";
 import tradingService from "./services/trading.js";
 import { calcIndicators } from "./indicators.js";
+import { startMonitorOpenTrades } from "./monitors.js";
 
 const { SYMBOLS, MAX_POSITIONS } = TRADING;
 const { BACKTEST_MODE } = MODE;
@@ -16,6 +17,9 @@ class TradingBot {
         this.maxRetries = 3;
         this.retryDelay = 30000; // 30 seconds
         this.latestCandles = {}; // Store latest candles for each symbol
+        this.MONITOR_INTERVAL_MS = 60 * 1000; // 1 minute
+        this.checkInterval = 15 * 1000;
+        this.openedBrockerDealIds = [];
     }
 
     // Initialize the bot and start necessary services
@@ -44,9 +48,8 @@ class TradingBot {
                 console.error(`[Bot] Initialization attempt ${retryCount} failed:`, error);
 
                 if (retryCount < this.maxRetries) {
-                    console.log(`[Bot] Refreshing session and retrying in ${this.retryDelay / 1000}s...`);
+                    console.log(`[Bot] Retrying in ${this.retryDelay / 1000}s...`);
                     await new Promise((resolve) => setTimeout(resolve, this.retryDelay));
-                    await refreshSession();
                 } else {
                     console.error("[Bot] Max retry attempts reached. Shutting down.");
                     throw error;
@@ -60,6 +63,7 @@ class TradingBot {
         this.setupWebSocket(tokens);
         this.startSessionPing();
         this.startAnalysisInterval();
+        this.startMonitorOpenTrades();
         this.isRunning = true;
     }
 
@@ -73,7 +77,10 @@ class TradingBot {
                     // Improved: log every received candle for debugging
                     // console.log("[WebSocket] Received candle for", candle.epic, candle);
                     // Store the latest candle for the symbol
-                    this.latestCandles[candle.epic] = candle;
+                    const quote = { ...this.latestCandles[candle.epic], ...candle };
+                    if (candle.priceType === "bid") quote.bid = candle.c;
+                    if (candle.priceType === "ask") quote.ask = candle.c;
+                    this.latestCandles[candle.epic] = quote;
                     // Only analyze on completed candles (avoid duplicates)
                     if (candle.complete || candle.snapshotTimeUTC) {
                         this.analyzeSymbol(candle.epic);
@@ -249,6 +256,10 @@ class TradingBot {
             }
         }
         tradingService.setSymbolMinSizes(minSizes);
+    }
+
+    async startMonitorOpenTrades() {
+        return startMonitorOpenTrades(this, this.MONITOR_INTERVAL_MS);
     }
 }
 

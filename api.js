@@ -297,6 +297,43 @@ export async function updateTrailingStop(positionId, stopLevel) {
     }
 }
 
+export const enableTrailingStop = async (dealId, stopDistance, profitLevel) => {
+    const response = await axios.put(
+        `${API.BASE_URL}/positions/${dealId}`,
+        {
+            trailingStop: true,
+            stopDistance: Number(stopDistance),
+            profitLevel: Number(profitLevel),
+        },
+        { headers: getHeaders(true) },
+    );
+
+    return response.data;
+};
+
+export const getWorkingOrders = async () => {
+    const response = await axios.get(`${API.BASE_URL}/workingorders`, { headers: getHeaders() });
+
+    return response.data;
+};
+
+export const cancelWorkingOrder = async (dealId) => {
+    const response = await axios.delete(`${API.BASE_URL}/workingorders/${dealId}`, {
+        headers: getHeaders(),
+    });
+
+    return response.data;
+};
+
+export async function closePosition(dealId) {
+    const response = await axios.delete(`${API.BASE_URL}/positions/${dealId}`, { headers: getHeaders(true) });
+    const confirmation = await getDealConfirmation(response.data.dealReference);
+    if (confirmation.dealStatus !== "ACCEPTED") {
+        throw new Error(`Position close rejected: ${confirmation.reason || confirmation.status}`);
+    }
+    return confirmation;
+}
+
 // Place an immediate position for scalping
 export async function placePosition(symbol, direction, size, level, stopLevel, profitLevel) {
     try {

@@ -35,6 +35,19 @@ export const TRADING = {
     PARTIAL_TP_PERCENTAGE: 0.5,
 };
 
+export const RISK = {
+    PER_TRADE: 0.03,
+    MAX_HOLD_TIME: 24 * 60,
+    DAILY_FORCED_CLOSE_UTC: true,
+    DAILY_LAST_ENTRY_MINUTE_UTC: 22 * 60,
+    DAILY_CLOSE_MINUTE_UTC: 22 * 60,
+    FRIDAY_LAST_ENTRY_HOUR_UTC: 18,
+    FRIDAY_CLOSE_HOUR_UTC: 20,
+    WEEKEND_FLAT: true,
+    DYNAMIC_TRAIL_MIN_R: 1,
+    DYNAMIC_TRAIL_DISTANCE_R: 0.35,
+};
+
 // Technical Analysis Configuration
 export const ANALYSIS = {
     // Multi-Timeframe Strategy
