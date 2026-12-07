@@ -1,9 +1,9 @@
-import { API } from "./config.js";
+import { API, CONNECTION } from "./config.js";
 import axios from "axios";
 
 let cst, xsecurity;
 let sessionStartTime = Date.now();
-const http = axios.create({ timeout: 15_000 });
+const http = axios.create({ timeout: CONNECTION.REQUEST_TIMEOUT_MS });
 
 // Base headers for API requests
 export const getHeaders = (includeContentType = false) => {
@@ -66,7 +66,7 @@ export const pingSession = async () => {
 
 // Refresh session tokens
 export const refreshSession = async () => {
-    if (Date.now() - sessionStartTime < 8.5 * 60 * 1000) return;
+    if (Date.now() - sessionStartTime < CONNECTION.SESSION_REFRESH_MS) return;
     try {
         const response = await http.get(`${API.BASE_URL}/session`, { headers: getHeaders() });
         cst = response.headers["cst"] ?? cst;

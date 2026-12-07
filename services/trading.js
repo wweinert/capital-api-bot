@@ -1,4 +1,4 @@
-import { TRADING, ANALYSIS, RISK } from "../config.js";
+import { RISK, PORTFOLIO, STRATEGY, TIMEFRAMES, ATR, SCHEDULE, QUOTES } from "../config.js";
 import {
     placePosition,
     updateTrailingStop,
@@ -9,20 +9,6 @@ import {
     getMarketDetails,
     getDealConfirmation,
 } from "../api.js";
-
-const AUTORESEARCH_ENTRY_PROFILE = {
-    id: "candidate_25881",
-    symbols: ["AUDUSD", "EURGBP", "GBPUSD", "USDCAD"],
-    allowedHoursUtc: [13, 14, 15, 16, 17, 18, 19, 20],
-    minBuyScore: 2,
-    minSellScore: 2,
-    scoreEdge: 0,
-    m15RsiBuyMax: 43,
-    m15RsiSellMin: 43,
-    bbTolerance: 0.00137,
-    stopAtrMultiplier: 2.43,
-    rewardRisk: 2.4,
-};
 
 class TradingService {
     constructor() {
@@ -88,9 +74,9 @@ class TradingService {
         const sellScore = sellConditions.filter(Boolean).length;
         console.log(`[Signal] BuyScore: ${buyScore}/${buyConditions.length}, SellScore: ${sellScore}/${sellConditions.length}`);
         let signal = null;
-        if (buyScore >= AUTORESEARCH_ENTRY_PROFILE.minBuyScore && buyScore >= sellScore + AUTORESEARCH_ENTRY_PROFILE.scoreEdge) {
+        if (buyScore >= STRATEGY.MIN_BUY_SCORE && buyScore >= sellScore + STRATEGY.SCORE_EDGE) {
             signal = "buy";
-        } else if (sellScore >= AUTORESEARCH_ENTRY_PROFILE.minSellScore && sellScore >= buyScore + AUTORESEARCH_ENTRY_PROFILE.scoreEdge) {
+        } else if (sellScore >= STRATEGY.MIN_SELL_SCORE && sellScore >= buyScore + STRATEGY.SCORE_EDGE) {
             signal = "sell";
         }
         return { signal, buyScore, sellScore };
@@ -106,7 +92,7 @@ class TradingService {
 
     isAutoresearchProfileActive(symbol, timestampMs = Date.now()) {
         const upperSymbol = String(symbol || "").toUpperCase();
-        if (!AUTORESEARCH_ENTRY_PROFILE.symbols.includes(upperSymbol)) {
+        if (!STRATEGY.SYMBOLS.includes(upperSymbol)) {
             return { active: false, reason: "symbol_not_in_profile" };
         }
         const now = new Date(timestampMs);
@@ -119,7 +105,7 @@ class TradingService {
         if (RISK.WEEKEND_FLAT && now.getUTCDay() === 5 && hourUtc >= Math.min(RISK.FRIDAY_LAST_ENTRY_HOUR_UTC, RISK.FRIDAY_CLOSE_HOUR_UTC)) {
             return { active: false, reason: "friday_entry_cutoff" };
         }
-        if (!AUTORESEARCH_ENTRY_PROFILE.allowedHoursUtc.includes(hourUtc)) {
+        if (!STRATEGY.HOURS_UTC.includes(hourUtc)) {
             return { active: false, reason: `outside_profile_hours_${hourUtc}` };
         }
         return { active: true, reason: "active" };
@@ -140,7 +126,7 @@ class TradingService {
                 `[Signal] No valid signal for ${symbol}. Reason: ${result.reason || "no_signal"} BuyScore: ${result.buyScore}, SellScore: ${result.sellScore}`,
             );
         } else {
-            console.log(`[Signal] Signal for ${symbol}: ${result.signal.toUpperCase()} (${AUTORESEARCH_ENTRY_PROFILE.id})`);
+            console.log(`[Signal] Signal for ${symbol}: ${result.signal.toUpperCase()} (${STRATEGY.ID})`);
         }
         return result;
     }
@@ -148,8 +134,8 @@ class TradingService {
         return [
             h4Indicators.macd?.histogram > 0,
             h1Indicators.ema9 > h1Indicators.ema21,
-            m15Indicators.rsi < AUTORESEARCH_ENTRY_PROFILE.m15RsiBuyMax,
-            bid <= (m15Indicators.bb?.lower ?? -Infinity) * (1 + AUTORESEARCH_ENTRY_PROFILE.bbTolerance),
+            m15Indicators.rsi < STRATEGY.RSI_BUY_MAX,
+            bid <= (m15Indicators.bb?.lower ?? -Infinity) * (1 + STRATEGY.BB_TOLERANCE),
         ];
     }
 
@@ -157,8 +143,8 @@ class TradingService {
         return [
             h4Indicators.macd?.histogram < 0,
             h1Indicators.ema9 < h1Indicators.ema21,
-            m15Indicators.rsi > AUTORESEARCH_ENTRY_PROFILE.m15RsiSellMin,
-            ask >= (m15Indicators.bb?.upper ?? Infinity) * (1 - AUTORESEARCH_ENTRY_PROFILE.bbTolerance),
+            m15Indicators.rsi > STRATEGY.RSI_SELL_MIN,
+            ask >= (m15Indicators.bb?.upper ?? Infinity) * (1 - STRATEGY.BB_TOLERANCE),
         ];
     }
 
@@ -178,9 +164,9 @@ class TradingService {
     async calculateTradeParameters(signal, symbol, bid, ask, indicators = {}) {
         const price = signal === "buy" ? ask : bid;
         const atr = Number.isFinite(indicators?.m15?.atr) && indicators.m15.atr > 0 ? indicators.m15.atr : await this.calculateATR(symbol);
-        const stopLossDistance = AUTORESEARCH_ENTRY_PROFILE.stopAtrMultiplier * atr;
+        const stopLossDistance = STRATEGY.STOP_ATR_MULTIPLIER * atr;
         const stopLossPrice = signal === "buy" ? price - stopLossDistance : price + stopLossDistance;
-        const takeProfitDistance = AUTORESEARCH_ENTRY_PROFILE.rewardRisk * stopLossDistance;
+        const takeProfitDistance = STRATEGY.REWARD_RISK * stopLossDistance;
         const takeProfitPrice = signal === "buy" ? price + takeProfitDistance : price - takeProfitDistance;
         const size = await this.positionSize(price, stopLossDistance, symbol);
         console.log(`[calculateTradeParameters] Size: ${size}`);
@@ -255,8 +241,8 @@ class TradingService {
 
     async calculateATR(symbol) {
         try {
-            const data = await getHistorical(symbol, ANALYSIS.TIMEFRAMES.ENTRY, 15);
-            if (!data?.prices || data.prices.length < 14) {
+            const data = await getHistorical(symbol, TIMEFRAMES.ENTRY, ATR.PERIOD + 1);
+            if (!data?.prices || data.prices.length < ATR.PERIOD) {
                 throw new Error("Insufficient data for ATR calculation");
             }
             let tr = [];
@@ -270,7 +256,7 @@ class TradingService {
                 const tr3 = Math.abs(low - prevClose);
                 tr.push(Math.max(tr1, tr2, tr3));
             }
-            const atr = tr.slice(-14).reduce((sum, val) => sum + val, 0) / 14;
+            const atr = tr.slice(-ATR.PERIOD).reduce((sum, val) => sum + val, 0) / ATR.PERIOD;
             return atr;
         } catch (error) {
             console.error("[ATR] Error:", error.message);
@@ -298,7 +284,7 @@ class TradingService {
                 return;
             }
             const hour = new Date().getUTCHours();
-            if (hour < 6 || hour > 22) {
+            if (hour < SCHEDULE.ENTRY_START_HOUR_UTC || hour > SCHEDULE.ENTRY_END_HOUR_UTC) {
                 console.log(`[ProcessPrice] Outside main trading session. Skipping ${symbol}.`);
                 return;
             }
@@ -306,7 +292,7 @@ class TradingService {
             const ask = candle.ask ?? candle.offer ?? candle.closePrice?.ask;
             if (!this.validatePrices(bid, ask, symbol)) return;
             const quoteTime = this.getSignalTimestampMs(message);
-            if (Date.now() - quoteTime > 30_000 || quoteTime > Date.now() + 1000) {
+            if (Date.now() - quoteTime > QUOTES.MAX_AGE_MS || quoteTime > Date.now() + QUOTES.MAX_FUTURE_MS) {
                 console.warn(`[ProcessPrice] Stale or future quote for ${symbol}.`);
                 return;
             }
@@ -330,8 +316,8 @@ class TradingService {
         const minSize = Number(market.dealingRules.minDealSize.value);
         const sizeStep = Number(market.dealingRules.minSizeIncrement.value);
         const leverage = 100 / Number(market.instrument.marginFactor);
-        const riskPct = TRADING.RISK_PER_TRADE;
-        const marginUse = TRADING.MAX_MARGIN_USAGE;
+        const riskPct = RISK.PER_TRADE;
+        const marginUse = PORTFOLIO.MARGIN_USAGE;
         const spread = Number(market.snapshot.offer) - Number(market.snapshot.bid);
         const quote = symbol.slice(-3);
         let quotePerCurrency = 1;
@@ -351,7 +337,7 @@ class TradingService {
 
         const riskSize = (balance * riskPct * quotePerCurrency) / stopLossDistance;
         const marginReserve = balance * (1 - marginUse);
-        const marginBudget = Math.min(Math.max(0, availableMargin - marginReserve), (balance * marginUse) / TRADING.MAX_POSITIONS);
+        const marginBudget = Math.min(Math.max(0, availableMargin - marginReserve), (balance * marginUse) / PORTFOLIO.MAX_POSITIONS);
         // Include the opening spread so the new position preserves the account-wide reserve.
         const marginSize = (marginBudget * quotePerCurrency) / (entryPrice / leverage + spread);
         const size = Math.floor(Math.min(riskSize, marginSize) / sizeStep) * sizeStep;
@@ -391,7 +377,7 @@ class TradingService {
 
         if (!symbol || !dealId || trailingStop || !["BUY", "SELL"].includes(direction) || ![entry, target, price].every(Number.isFinite)) return;
 
-        const riskDistance = Math.abs(target - entry) / AUTORESEARCH_ENTRY_PROFILE.rewardRisk;
+        const riskDistance = Math.abs(target - entry) / STRATEGY.REWARD_RISK;
         const favorableMove = direction === "BUY" ? price - entry : entry - price;
 
         if (!(riskDistance > 0) || favorableMove < riskDistance * RISK.DYNAMIC_TRAIL_MIN_R) return;

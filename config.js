@@ -1,6 +1,5 @@
 import "dotenv/config";
 
-// API Configuration
 export const API = {
     KEY: process.env.API_KEY,
     IDENTIFIER: process.env.API_IDENTIFIER,
@@ -9,31 +8,19 @@ export const API = {
     WS_URL: process.env.WS_BASE_URL,
 };
 
-// Trading Configuration
-export const TRADING = {
-    // Instruments and timeframes
-    SYMBOLS: ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "USDCAD"],
-    TIMEFRAMES: ["MINUTE", "MINUTE_5", "MINUTE_15", "MINUTE_30", "HOUR", "HOUR_4", "DAY"],
+export const CONNECTION = {
+    REQUEST_TIMEOUT_MS: 15_000,
+    SESSION_PING_MS: 9 * 60 * 1000,
+    SESSION_REFRESH_MS: 8.5 * 60 * 1000,
+    WS_HEARTBEAT_MS: 4 * 60 * 1000,
+    WS_RECONNECT_MS: 5_000,
+};
 
-    // Position sizing and risk management
-    LEVERAGE: 30,
-    RISK_PER_TRADE: 0.03,
-    MAX_MARGIN_USAGE: 0.9,
+export const SYMBOLS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "USDCAD"];
+
+export const PORTFOLIO = {
     MAX_POSITIONS: 5,
-    PROFIT_THRESHOLD: 0.05,
-    POSITION_SIZE_INCREASE: 0.5,
-
-    // Take profit and stop loss
-    REWARD_RISK_RATIO: 2,
-    TRAILING_STOP_ACTIVATION: 0.5,
-    TRAILING_STOP_PIPS: 10,
-
-    // Position sizing limits
-    FOREX_MIN_SIZE: 100,
-
-    // Partial profit taking
-    PARTIAL_TP_ENABLED: true,
-    PARTIAL_TP_PERCENTAGE: 0.5,
+    MARGIN_USAGE: 0.9,
 };
 
 export const RISK = {
@@ -49,72 +36,68 @@ export const RISK = {
     DYNAMIC_TRAIL_DISTANCE_R: 0.35,
 };
 
-// Technical Analysis Configuration
-export const ANALYSIS = {
-    INTERVAL_MS: 15 * 60 * 1000,
-
-    // Multi-Timeframe Strategy
-    TIMEFRAMES: {
-        TREND: "HOUR_4", // Trend direction
-        SETUP: "HOUR", // Trade setup
-        ENTRY: "MINUTE_15", // Entry/Exit timing
-    },
-
-    // EMAs for trend and entry
-    EMA: {
-        TREND: {
-            FAST: 50,
-            SLOW: 200,
-        },
-        ENTRY: {
-            FAST: 9,
-            SLOW: 21,
-        },
-    },
-
-    // RSI settings
-    RSI: {
-        PERIOD: 14,
-        OVERBOUGHT: 70,
-        OVERSOLD: 30,
-        EXIT_OVERBOUGHT: 65, // Earlier exit
-        EXIT_OVERSOLD: 35,
-    },
-
-    // MACD settings
-    MACD: {
-        FAST: 12,
-        SLOW: 26,
-        SIGNAL: 9,
-    },
-
-    // Bollinger Bands
-    BOLLINGER: {
-        PERIOD: 20,
-        STD_DEV: 2,
-    },
-
-    // ATR for stop loss and trailing
-    ATR: {
-        PERIOD: 14,
-        STOP_MULTIPLIER: 1.5,
-        TRAILING_MULTIPLIER: 1.0,
-    },
-
-    // Risk Management
-    RISK: {
-        PER_TRADE: 0.03,
-        REWARD_RATIO: 2.0, // Target 2:1 reward/risk
-        PARTIAL_TAKE_PROFIT: 0.5, // Take 50% profit at 1:1
-    },
+export const TIMEFRAMES = {
+    TREND: "HOUR_4",
+    SETUP: "HOUR",
+    ENTRY: "MINUTE_15",
 };
 
-// Trading Sessions (UTC times)
-export const SESSIONS = {
-    LONDON_START: "08:00",
-    LONDON_END: "16:00",
-    NY_START: "13:00",
-    NY_END: "21:00",
+export const SCHEDULE = {
+    ANALYSIS_MS: 15 * 60 * 1000,
+    MONITOR_MS: 60 * 1000,
+    POSITIONS_MS: 15 * 1000,
+    ENTRY_START_HOUR_UTC: 6,
+    ENTRY_END_HOUR_UTC: 22,
+};
+
+export const HISTORY = {
+    BARS: 220,
+    REQUEST_DELAY_MS: 1000,
+};
+
+export const QUOTES = {
+    MAX_AGE_MS: 30_000,
+    MAX_FUTURE_MS: 1000,
+};
+
+export const EMA = {
+    TREND_FAST: 50,
+    TREND_SLOW: 200,
+    ENTRY_FAST: 9,
+    ENTRY_SLOW: 21,
+};
+
+export const RSI = { PERIOD: 14 };
+export const MACD = { FAST: 12, SLOW: 26, SIGNAL: 9 };
+export const BOLLINGER = { PERIOD: 20, STD_DEV: 2 };
+export const ATR = { PERIOD: 14 };
+
+export const STRATEGY = {
+    ID: "candidate_25881",
+    SYMBOLS: ["AUDUSD", "EURGBP", "GBPUSD", "USDCAD"],
+    HOURS_UTC: [13, 14, 15, 16, 17, 18, 19, 20],
+    MIN_BUY_SCORE: 2,
+    MIN_SELL_SCORE: 2,
+    SCORE_EDGE: 0,
+    RSI_BUY_MAX: 43,
+    RSI_SELL_MIN: 43,
+    BB_TOLERANCE: 0.00137,
+    STOP_ATR_MULTIPLIER: 2.43,
+    REWARD_RISK: 2.4,
+};
+
+export const PROFIT_MONITOR = {
+    ACTIVATE_AT: 0.2,
+    MIN_PROFIT: 0.02,
+    TRAIL_AT: 0.33,
+    TRAIL_DISTANCE: 0.15,
+    MAX_GIVEBACK: 0.125,
+    GIVEBACK_FRACTION: 0.5,
+    MIN_PULLBACK: 0.08,
+    PULLBACK_FRACTION: 0.25,
+    MOMENTUM_WINDOW_MS: 30_000,
+    STALL_MS: 60_000,
+    RETRY_MS: 15_000,
 };
 
 // Mode Configuration
@@ -132,9 +115,6 @@ export const DEV = {
     },
     ANALYSIS_INTERVAL_MS: 60 * 1000, // 1 minute between analyses (was 15 min)
 };
-
-// For convenience in error messages and logging
-export const VERSION = "1.0.0";
 
 export const SESSIONS_v2 = {
     sydney: {

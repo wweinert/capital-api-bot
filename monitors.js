@@ -1,5 +1,5 @@
 import { getOpenPositions, getWorkingOrders, cancelWorkingOrder, closePosition } from "./api.js";
-import { RISK, TRADING } from "./config.js";
+import { RISK, SYMBOLS, PROFIT_MONITOR, QUOTES, SCHEDULE } from "./config.js";
 
 import tradingService from "./services/trading.js";
 
@@ -24,22 +24,6 @@ async function closePositionOnce(dealId) {
     return closing.promise;
 }
 
-// Price distances are fractions of the position's actual entry-to-TP distance.
-const PROFIT_MONITOR = {
-    ACTIVATE_AT: 0.2,
-    MIN_PROFIT: 0.02,
-    TRAIL_AT: 0.33,
-    TRAIL_DISTANCE: 0.15,
-    MAX_GIVEBACK: 0.125,
-    GIVEBACK_FRACTION: 0.5,
-    MIN_PULLBACK: 0.08,
-    PULLBACK_FRACTION: 0.25,
-    MOMENTUM_WINDOW_MS: 30_000,
-    STALL_MS: 60_000,
-    MAX_QUOTE_AGE_MS: 30_000,
-    RETRY_MS: 15_000,
-};
-
 export async function monitorProfit(bot, positions) {
     if (bot.monitorInProgress || !Array.isArray(positions)) return;
     const c = PROFIT_MONITOR;
@@ -50,7 +34,7 @@ export async function monitorProfit(bot, positions) {
     for (const item of positions) {
         const { position, market } = item ?? {};
         const { dealId, direction } = position ?? {};
-        if (!dealId || !TRADING.SYMBOLS.includes(market?.epic) || !["BUY", "SELL"].includes(direction)) continue;
+        if (!dealId || !SYMBOLS.includes(market?.epic) || !["BUY", "SELL"].includes(direction)) continue;
         if (market.marketStatus && market.marketStatus !== "TRADEABLE") continue;
         const entry = Number(position.level);
         const target = Number(position.profitLevel);
@@ -58,7 +42,7 @@ export async function monitorProfit(bot, positions) {
         const ask = Number(market.offer ?? market.ask);
         const time = parseOpenTimeMs(market.updateTimeUTC);
         if (![entry, target, bid, ask, time].every(Number.isFinite) || entry <= 0 || target <= 0 || bid <= 0 || ask < bid) continue;
-        if (Date.now() - time > c.MAX_QUOTE_AGE_MS || time > Date.now() + 1000) continue;
+        if (Date.now() - time > QUOTES.MAX_AGE_MS || time > Date.now() + QUOTES.MAX_FUTURE_MS) continue;
         const sign = direction === "BUY" ? 1 : -1;
         const distance = sign * (target - entry);
         if (distance <= 0) continue;
@@ -113,7 +97,7 @@ export async function monitorProfit(bot, positions) {
     }
 }
 
-export async function startMonitorOpenTrades(bot, intervalMs = 20 * 1000) {
+export async function startMonitorOpenTrades(bot, intervalMs = SCHEDULE.MONITOR_MS) {
     console.log(`[Monitoring] Checking open trades at ${new Date().toISOString()}`);
     if (bot.monitorInterval) clearInterval(bot.monitorInterval);
     if (!bot.dealIdMonitorInterval) logDeals(bot);

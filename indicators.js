@@ -1,7 +1,5 @@
-import { SMA, EMA, RSI, BollingerBands, MACD } from "technicalindicators";
-import { ANALYSIS } from "./config.js";
-
-const { RSI: RSI_CONFIG, MACD: MACD_CONFIG, BOLLINGER, ATR: ATR_CONFIG } = ANALYSIS;
+import { EMA, RSI, BollingerBands, MACD } from "technicalindicators";
+import { TIMEFRAMES, EMA as EMA_CONFIG, RSI as RSI_CONFIG, MACD as MACD_CONFIG, BOLLINGER, ATR } from "./config.js";
 
 export async function calcIndicators(bars) {
     if (!bars || !Array.isArray(bars) || bars.length === 0) {
@@ -14,10 +12,10 @@ export async function calcIndicators(bars) {
     const lows = bars.map((b) => b.low || b.Low || b.lowPrice?.bid || 0);
 
     // Essential indicators per strategy
-    const emaFast = EMA.calculate({ period: ANALYSIS.EMA.TREND.FAST, values: closes });
-    const emaSlow = EMA.calculate({ period: ANALYSIS.EMA.TREND.SLOW, values: closes });
-    const ema9 = EMA.calculate({ period: ANALYSIS.EMA.ENTRY.FAST, values: closes });
-    const ema21 = EMA.calculate({ period: ANALYSIS.EMA.ENTRY.SLOW, values: closes });
+    const emaFast = EMA.calculate({ period: EMA_CONFIG.TREND_FAST, values: closes });
+    const emaSlow = EMA.calculate({ period: EMA_CONFIG.TREND_SLOW, values: closes });
+    const ema9 = EMA.calculate({ period: EMA_CONFIG.ENTRY_FAST, values: closes });
+    const ema21 = EMA.calculate({ period: EMA_CONFIG.ENTRY_SLOW, values: closes });
 
     // Calculate ATR for dynamic stops
     const tr = [];
@@ -27,7 +25,7 @@ export async function calcIndicators(bars) {
         const lc = Math.abs(lows[i] - closes[i - 1]);
         tr.push(Math.max(hl, hc, lc));
     }
-    const atr = tr.slice(-14).reduce((sum, val) => sum + val, 0) / 14;
+    const atr = tr.slice(-ATR.PERIOD).reduce((sum, val) => sum + val, 0) / ATR.PERIOD;
 
     return {
         // Trend EMAs
@@ -80,7 +78,7 @@ export async function analyzeTrend(symbol, getHistorical) {
 
     try {
         const [h4Data, d1Data] = await Promise.all([
-            getHistorical(symbol, ANALYSIS.TIMEFRAMES.TREND, 50), // Changed from STRATEGY.ANALYSIS
+            getHistorical(symbol, TIMEFRAMES.TREND, 50),
             getHistorical(symbol, "DAY", 30),
         ]);
 

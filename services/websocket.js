@@ -1,5 +1,5 @@
 import WebSocket from "ws";
-import { API } from "../config.js";
+import { API, CONNECTION } from "../config.js";
 
 const { WS_URL, KEY: API_KEY } = API;
 
@@ -43,7 +43,7 @@ class WebSocketService {
                 this.heartbeatInterval = setInterval(() => {
                     if (socket.readyState !== WebSocket.OPEN) return;
                     socket.send(JSON.stringify({ destination: "ping", correlationId: "ping", cst, securityToken: xsecurity }));
-                }, 4 * 60 * 1000);
+                }, CONNECTION.WS_HEARTBEAT_MS);
             });
 
             socket.on("message", (data) => {
@@ -59,8 +59,8 @@ class WebSocketService {
                 clearInterval(this.heartbeatInterval);
                 this.heartbeatInterval = null;
                 if (!this.shouldReconnect) return;
-                console.log("WebSocket disconnected, attempting to reconnect in 5s...");
-                this.reconnectTimeout = setTimeout(connectWS, 5000);
+                console.log(`WebSocket disconnected, attempting to reconnect in ${CONNECTION.WS_RECONNECT_MS / 1000}s...`);
+                this.reconnectTimeout = setTimeout(connectWS, CONNECTION.WS_RECONNECT_MS);
             });
         };
 

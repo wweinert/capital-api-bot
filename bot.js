@@ -1,18 +1,18 @@
 import { startSession, pingSession, getHistorical, getAccountInfo, getOpenPositions, getSessionTokens } from "./api.js";
-import { TRADING, ANALYSIS } from "./config.js";
+import { SYMBOLS, PORTFOLIO, TIMEFRAMES, SCHEDULE, HISTORY, CONNECTION } from "./config.js";
 import webSocketService from "./services/websocket.js";
 import tradingService from "./services/trading.js";
 import { calcIndicators } from "./indicators.js";
 import { startMonitorOpenTrades } from "./monitors.js";
 
-const { SYMBOLS, MAX_POSITIONS } = TRADING;
+const { MAX_POSITIONS } = PORTFOLIO;
 
 class TradingBot {
     constructor() {
-        this.pingInterval = 9 * 60 * 1000;
+        this.pingInterval = CONNECTION.SESSION_PING_MS;
         this.latestCandles = {}; // Store latest candles for each symbol
-        this.MONITOR_INTERVAL_MS = 60 * 1000; // 1 minute
-        this.checkInterval = 15 * 1000;
+        this.MONITOR_INTERVAL_MS = SCHEDULE.MONITOR_MS;
+        this.checkInterval = SCHEDULE.POSITIONS_MS;
         this.openedBrockerDealIds = [];
     }
 
@@ -83,7 +83,7 @@ class TradingBot {
 
     // Start analysis interval
     startAnalysisInterval() {
-        const interval = ANALYSIS.INTERVAL_MS;
+        const interval = SCHEDULE.ANALYSIS_MS;
         console.log(`Starting analysis interval: ${interval / 1000}s`);
         setInterval(async () => {
             try {
@@ -122,14 +122,13 @@ class TradingBot {
 
     // Get historical data for all timeframes
     async fetchHistoricalData(symbol) {
-        const { TREND, SETUP, ENTRY } = ANALYSIS.TIMEFRAMES;
+        const { TREND, SETUP, ENTRY } = TIMEFRAMES;
         const timeframes = [TREND, SETUP, ENTRY];
 
-        const count = 220; // Fetch enough candles for EMA200
-        const delays = [1000, 1000, 1000];
+        const count = HISTORY.BARS;
         const results = [];
         for (let i = 0; i < timeframes.length; i++) {
-            if (i > 0) await new Promise((resolve) => setTimeout(resolve, delays[i - 1]));
+            if (i > 0) await new Promise((resolve) => setTimeout(resolve, HISTORY.REQUEST_DELAY_MS));
             const data = await getHistorical(symbol, timeframes[i], count);
             results.push(data);
         }
