@@ -47,12 +47,6 @@ class TradingBot {
                     if (candle.priceType === "bid") quote.bid = candle.c;
                     if (candle.priceType === "ask") quote.ask = candle.c;
                     this.latestCandles[candle.epic] = quote;
-                    // Only analyze on completed candles (avoid duplicates)
-                    if (candle.complete || candle.snapshotTimeUTC) {
-                        this.analyzeSymbol(candle.epic).catch((error) => {
-                            console.error(`[Analysis] Failed for ${candle.epic}:`, error.message);
-                        });
-                    }
                 } else {
                     // Log all other messages for debugging
                     // console.log("[WebSocket] Message received but no epic:", message);
@@ -85,7 +79,7 @@ class TradingBot {
     startAnalysisInterval() {
         const interval = SCHEDULE.ANALYSIS_MS;
         console.log(`Starting analysis interval: ${interval / 1000}s`);
-        setInterval(async () => {
+        const run = async () => {
             try {
                 const now = new Date();
                 const date = now.toLocaleDateString();
@@ -95,8 +89,11 @@ class TradingBot {
                 await this.analyzeAllSymbols();
             } catch (error) {
                 console.error("Analysis interval error:", error);
+            } finally {
+                setTimeout(run, interval - (Date.now() % interval));
             }
-        }, interval);
+        };
+        setTimeout(run, interval - (Date.now() % interval));
     }
 
     // Update account information and positions
@@ -120,42 +117,30 @@ class TradingBot {
         }
     }
 
-    // Get historical data for all timeframes
+    // Get entry-timeframe history
     async fetchHistoricalData(symbol) {
-        const { TREND, SETUP, ENTRY } = TIMEFRAMES;
-        const timeframes = [TREND, SETUP, ENTRY];
-
-        const count = HISTORY.BARS;
-        const results = [];
-        for (let i = 0; i < timeframes.length; i++) {
-            if (i > 0) await new Promise((resolve) => setTimeout(resolve, HISTORY.REQUEST_DELAY_MS));
-            const data = await getHistorical(symbol, timeframes[i], count);
-            results.push(data);
-        }
-        return {
-            h4Data: results[0],
-            h1Data: results[1],
-            m15Data: results[2],
-        };
+        return getHistorical(symbol, TIMEFRAMES.ENTRY, HISTORY.BARS);
     }
 
     // Analyze a single symbol
     async analyzeSymbol(symbol) {
         console.log(`Analyzing ${symbol}...`);
 
-        // Fetch and calculate all required data
-        const { h4Data, h1Data, m15Data } = await this.fetchHistoricalData(symbol);
+        const data = await this.fetchHistoricalData(symbol);
+        const now = Date.now();
+        const prices = data.prices.map((bar) => ({
+            ...bar,
+            timestamp: typeof bar.timestamp === "number" ? bar.timestamp : Date.parse(
+                /(?:Z|[+-]\d{2}:\d{2})$/i.test(bar.timestamp) ? bar.timestamp : `${bar.timestamp}Z`,
+            ),
+        })).filter((bar) => bar.timestamp <= now);
+        const bars = prices.filter((bar) => bar.timestamp + SCHEDULE.ANALYSIS_MS <= now);
+        if (bars.at(-1)?.timestamp + SCHEDULE.ANALYSIS_MS !== Math.floor(now / SCHEDULE.ANALYSIS_MS) * SCHEDULE.ANALYSIS_MS) return;
 
+        // Closed-bar ATR validates the signal; current ATR sets the initial stop.
         const indicators = {
-            h4: await calcIndicators(h4Data.prices), // Trend direction
-            h1: await calcIndicators(h1Data.prices), // Setup confirmation
-            m15: await calcIndicators(m15Data.prices), // Entry/Exit timing
-        };
-
-        // We don't need separate trend analysis anymore as it's part of the H4 indicators
-        const trendAnalysis = {
-            h4Trend: indicators.h4.isBullishTrend ? "bullish" : "bearish",
-            h4Indicators: indicators.h4,
+            signalAtr: (await calcIndicators(bars)).atr,
+            atr: (await calcIndicators(prices)).atr,
         };
 
         // Use the latest real-time candle for bid/ask
@@ -169,10 +154,7 @@ class TradingBot {
                 ...latestCandle,
                 symbol: symbol,
                 indicators,
-                trendAnalysis,
-                h4Data: h4Data.prices,
-                h1Data: h1Data.prices,
-                m15Data: m15Data.prices,
+                bars,
             },
             MAX_POSITIONS,
         );
@@ -180,7 +162,7 @@ class TradingBot {
 
     // Analyze all symbols
     async analyzeAllSymbols() {
-        for (const symbol of SYMBOLS) {
+        for (const symbol of tradingService.getActiveSymbols()) {
             if (!this.latestCandles[symbol]) continue; // Only analyze if we have a candle
             try {
                 await this.analyzeSymbol(symbol);

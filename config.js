@@ -16,17 +16,15 @@ export const CONNECTION = {
     WS_RECONNECT_MS: 5_000,
 };
 
-export const SYMBOLS = ["EURUSD", "GBPUSD", "EURGBP", "AUDUSD", "USDCAD"];
-
 export const PORTFOLIO = {
-    MAX_POSITIONS: 5,
+    MAX_POSITIONS: 2,
     MARGIN_USAGE: 0.9,
 };
 
 export const RISK = {
     PER_TRADE: 0.03,
-    MAX_HOLD_TIME: 24 * 60,
-    DAILY_FORCED_CLOSE_UTC: true,
+    MAX_HOLD_TIME: 4 * 60,
+    DAILY_FORCED_CLOSE_UTC: false,
     DAILY_LAST_ENTRY_MINUTE_UTC: 22 * 60,
     DAILY_CLOSE_MINUTE_UTC: 22 * 60,
     FRIDAY_LAST_ENTRY_HOUR_UTC: 18,
@@ -38,21 +36,17 @@ export const RISK = {
 
 export const TIMEFRAMES = {
     TREND: "HOUR_4",
-    SETUP: "HOUR",
-    ENTRY: "MINUTE_15",
+    ENTRY: "MINUTE_30",
 };
 
 export const SCHEDULE = {
-    ANALYSIS_MS: 15 * 60 * 1000,
+    ANALYSIS_MS: 30 * 60 * 1000,
     MONITOR_MS: 60 * 1000,
     POSITIONS_MS: 15 * 1000,
-    ENTRY_START_HOUR_UTC: 6,
-    ENTRY_END_HOUR_UTC: 22,
 };
 
 export const HISTORY = {
     BARS: 220,
-    REQUEST_DELAY_MS: 1000,
 };
 
 export const QUOTES = {
@@ -73,15 +67,11 @@ export const BOLLINGER = { PERIOD: 20, STD_DEV: 2 };
 export const ATR = { PERIOD: 14 };
 
 export const STRATEGY = {
-    ID: "candidate_25881",
-    SYMBOLS: ["AUDUSD", "EURGBP", "GBPUSD", "USDCAD"],
-    HOURS_UTC: [13, 14, 15, 16, 17, 18, 19, 20],
-    MIN_BUY_SCORE: 2,
-    MIN_SELL_SCORE: 2,
-    SCORE_EDGE: 0,
-    RSI_BUY_MAX: 43,
-    RSI_SELL_MIN: 43,
-    BB_TOLERANCE: 0.00137,
+    ID: "m30_breakout_4",
+    LOOKBACK: 4,
+    MIN_BODY_FRACTION: 0.3,
+    MIN_BODY_ATR: 0.1,
+    MAX_SPREAD_ATR: 0.2,
     STOP_ATR_MULTIPLIER: 2.43,
     REWARD_RISK: 2.4,
 };
@@ -116,25 +106,27 @@ export const DEV = {
     ANALYSIS_INTERVAL_MS: 60 * 1000, // 1 minute between analyses (was 15 min)
 };
 
-export const SESSIONS_v2 = {
+export const SESSIONS = {
     sydney: {
         START: "22:00",
         END: "07:00",
-        SYMBOLS: ["USDJPY", "GBPUSD", "AUDJPY", "EURUSD", "USDCHF"],
+        SYMBOLS: ["USDJPY", "AUDUSD", "AUDJPY", "EURUSD"],
     },
     tokyo: {
         START: "00:00",
         END: "09:00",
-        SYMBOLS: ["USDCHF", "AUDUSD", "EURJPY", "EURUSD", "AUDJPY"],
+        SYMBOLS: ["USDJPY", "AUDUSD", "AUDJPY", "EURUSD"],
     },
     london: {
         START: "08:00",
         END: "17:00",
-        SYMBOLS: ["EURUSD", "GBPUSD", "AUDUSD", "GBPCHF", "USDCHF"],
+        SYMBOLS: ["EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "AUDJPY", "EURJPY", "GBPJPY"],
     },
     newYork: {
         START: "13:00",
         END: "21:00",
-        SYMBOLS: ["USDJPY", "GBPUSD", "AUDUSD", "AUDJPY", "EURJPY"],
+        SYMBOLS: ["EURUSD", "GBPUSD", "USDJPY", "USDCAD", "USDCHF", "AUDUSD", "AUDJPY", "EURJPY"],
     },
 };
+
+export const SYMBOLS = [...new Set(Object.values(SESSIONS).flatMap((session) => session.SYMBOLS))];

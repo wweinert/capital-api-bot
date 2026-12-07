@@ -223,7 +223,7 @@ export async function getHistorical(symbol, resolution, count, from = null, to =
                 high: p.highPrice?.bid,
                 low: p.lowPrice?.bid,
                 open: p.openPrice?.bid,
-                timestamp: p.snapshotTime,
+                timestamp: p.snapshotTimeUTC ?? p.snapshotTime,
             })),
         };
     } catch (error) {

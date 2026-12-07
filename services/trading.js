@@ -1,4 +1,4 @@
-import { RISK, PORTFOLIO, STRATEGY, TIMEFRAMES, ATR, SCHEDULE, QUOTES } from "../config.js";
+import { RISK, PORTFOLIO, STRATEGY, TIMEFRAMES, ATR, SCHEDULE, QUOTES, SESSIONS } from "../config.js";
 import {
     placePosition,
     updateTrailingStop,
@@ -46,42 +46,6 @@ class TradingService {
         return true;
     }
 
-    validateIndicatorData(h4Data, h4Indicators, h1Indicators, m15Indicators, trendAnalysis) {
-        const values = [
-            h4Indicators?.macd?.histogram,
-            h1Indicators?.ema9, h1Indicators?.ema21,
-            m15Indicators?.rsi, m15Indicators?.atr,
-            m15Indicators?.bb?.lower, m15Indicators?.bb?.upper,
-        ];
-        if (!Array.isArray(h4Data) || !h4Data.length || !trendAnalysis || !values.every(Number.isFinite) || !(m15Indicators.atr > 0)) {
-            console.log("[Signal] Missing required indicators data");
-            return false;
-        }
-        return true;
-    }
-
-    logMarketConditions(symbol, bid, ask, h4Indicators, h1Indicators, m15Indicators, trendAnalysis) {
-        // console.log(`\n=== Analyzing ${symbol} ===`);
-        // console.log("Current price:", { bid, ask });
-        // console.log("[H4] EMA Fast:", h4Indicators.emaFast, "EMA Slow:", h4Indicators.emaSlow, "MACD:", h4Indicators.macd?.histogram);
-        // console.log("[H1] EMA9:", h1Indicators.ema9, "EMA21:", h1Indicators.ema21, "RSI:", h1Indicators.rsi);
-        // console.log("[M15] EMA9:", m15Indicators.ema9, "EMA21:", m15Indicators.ema21, "RSI:", m15Indicators.rsi, "BB:", m15Indicators.bb);
-        // console.log("Trend:", trendAnalysis.h4Trend);
-    }
-
-    evaluateSignals(buyConditions, sellConditions) {
-        const buyScore = buyConditions.filter(Boolean).length;
-        const sellScore = sellConditions.filter(Boolean).length;
-        console.log(`[Signal] BuyScore: ${buyScore}/${buyConditions.length}, SellScore: ${sellScore}/${sellConditions.length}`);
-        let signal = null;
-        if (buyScore >= STRATEGY.MIN_BUY_SCORE && buyScore >= sellScore + STRATEGY.SCORE_EDGE) {
-            signal = "buy";
-        } else if (sellScore >= STRATEGY.MIN_SELL_SCORE && sellScore >= buyScore + STRATEGY.SCORE_EDGE) {
-            signal = "sell";
-        }
-        return { signal, buyScore, sellScore };
-    }
-
     getSignalTimestampMs(message) {
         const raw = message?.timestamp || message?.snapshotTimeUTC || message?.snapshotTime || message?.updateTimeUTC || message?.updateTime;
         const numeric = Number(raw);
@@ -90,62 +54,21 @@ class TradingService {
         return Number.isFinite(parsed) ? parsed : Date.now();
     }
 
-    isAutoresearchProfileActive(symbol, timestampMs = Date.now()) {
-        const upperSymbol = String(symbol || "").toUpperCase();
-        if (!STRATEGY.SYMBOLS.includes(upperSymbol)) {
-            return { active: false, reason: "symbol_not_in_profile" };
-        }
+    getActiveSymbols(timestampMs = Date.now()) {
         const now = new Date(timestampMs);
-        const hourUtc = now.getUTCHours();
-        const minuteUtc = hourUtc * 60 + now.getUTCMinutes();
-        if (now.getUTCDay() === 0 || now.getUTCDay() === 6) return { active: false, reason: "weekend" };
-        if (RISK.DAILY_FORCED_CLOSE_UTC && minuteUtc >= Math.min(RISK.DAILY_LAST_ENTRY_MINUTE_UTC, RISK.DAILY_CLOSE_MINUTE_UTC)) {
-            return { active: false, reason: "daily_entry_cutoff" };
-        }
-        if (RISK.WEEKEND_FLAT && now.getUTCDay() === 5 && hourUtc >= Math.min(RISK.FRIDAY_LAST_ENTRY_HOUR_UTC, RISK.FRIDAY_CLOSE_HOUR_UTC)) {
-            return { active: false, reason: "friday_entry_cutoff" };
-        }
-        if (!STRATEGY.HOURS_UTC.includes(hourUtc)) {
-            return { active: false, reason: `outside_profile_hours_${hourUtc}` };
-        }
-        return { active: true, reason: "active" };
-    }
+        const day = now.getUTCDay();
+        const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
+        if (day === 0 || day === 6) return [];
+        if (RISK.DAILY_FORCED_CLOSE_UTC && minute >= Math.min(RISK.DAILY_LAST_ENTRY_MINUTE_UTC, RISK.DAILY_CLOSE_MINUTE_UTC)) return [];
+        if (RISK.WEEKEND_FLAT && day === 5 && now.getUTCHours() >= Math.min(RISK.FRIDAY_LAST_ENTRY_HOUR_UTC, RISK.FRIDAY_CLOSE_HOUR_UTC)) return [];
 
-    async generateAndValidateSignal(candle, message, symbol, bid, ask) {
-        const indicators = candle.indicators || {};
-        // Log all indicator values for debugging
-        // console.log(`[Signal] Generating signal for ${symbol}`);
-        // console.log("[Indicators] H4:", indicators.h4);
-        // console.log("[Indicators] H1:", indicators.h1);
-        // console.log("[Indicators] M15:", indicators.m15);
-        const trendAnalysis = message.trendAnalysis;
-        const timestampMs = this.getSignalTimestampMs(message);
-        const result = this.generateSignals(symbol, message.h4Data, indicators.h4, indicators.h1, indicators.m15, trendAnalysis, bid, ask, timestampMs);
-        if (!result.signal) {
-            console.log(
-                `[Signal] No valid signal for ${symbol}. Reason: ${result.reason || "no_signal"} BuyScore: ${result.buyScore}, SellScore: ${result.sellScore}`,
-            );
-        } else {
-            console.log(`[Signal] Signal for ${symbol}: ${result.signal.toUpperCase()} (${STRATEGY.ID})`);
-        }
-        return result;
-    }
-    generateBuyConditions(h4Indicators, h1Indicators, m15Indicators, trendAnalysis, bid) {
-        return [
-            h4Indicators.macd?.histogram > 0,
-            h1Indicators.ema9 > h1Indicators.ema21,
-            m15Indicators.rsi < STRATEGY.RSI_BUY_MAX,
-            bid <= (m15Indicators.bb?.lower ?? -Infinity) * (1 + STRATEGY.BB_TOLERANCE),
-        ];
-    }
-
-    generateSellConditions(h4Indicators, h1Indicators, m15Indicators, trendAnalysis, ask) {
-        return [
-            h4Indicators.macd?.histogram < 0,
-            h1Indicators.ema9 < h1Indicators.ema21,
-            m15Indicators.rsi > STRATEGY.RSI_SELL_MIN,
-            ask >= (m15Indicators.bb?.upper ?? Infinity) * (1 - STRATEGY.BB_TOLERANCE),
-        ];
+        return [...new Set(Object.values(SESSIONS).filter((session) => {
+            const [startHour, startMinute] = session.START.split(":").map(Number);
+            const [endHour, endMinute] = session.END.split(":").map(Number);
+            const start = startHour * 60 + startMinute;
+            const end = endHour * 60 + endMinute;
+            return start < end ? minute >= start && minute < end : minute >= start || minute < end;
+        }).flatMap((session) => session.SYMBOLS))];
     }
 
     async executeTrade(signal, symbol, bid, ask, indicators = {}) {
@@ -163,7 +86,7 @@ class TradingService {
 
     async calculateTradeParameters(signal, symbol, bid, ask, indicators = {}) {
         const price = signal === "buy" ? ask : bid;
-        const atr = Number.isFinite(indicators?.m15?.atr) && indicators.m15.atr > 0 ? indicators.m15.atr : await this.calculateATR(symbol);
+        const atr = Number.isFinite(indicators?.atr) && indicators.atr > 0 ? indicators.atr : await this.calculateATR(symbol);
         const stopLossDistance = STRATEGY.STOP_ATR_MULTIPLIER * atr;
         const stopLossPrice = signal === "buy" ? price - stopLossDistance : price + stopLossDistance;
         const takeProfitDistance = STRATEGY.REWARD_RISK * stopLossDistance;
@@ -283,11 +206,6 @@ class TradingService {
                 console.log(`[ProcessPrice] ${symbol} already has an open position.`);
                 return;
             }
-            const hour = new Date().getUTCHours();
-            if (hour < SCHEDULE.ENTRY_START_HOUR_UTC || hour > SCHEDULE.ENTRY_END_HOUR_UTC) {
-                console.log(`[ProcessPrice] Outside main trading session. Skipping ${symbol}.`);
-                return;
-            }
             const bid = candle.bid ?? candle.closePrice?.bid;
             const ask = candle.ask ?? candle.offer ?? candle.closePrice?.ask;
             if (!this.validatePrices(bid, ask, symbol)) return;
@@ -297,7 +215,8 @@ class TradingService {
                 return;
             }
 
-            const { signal } = await this.generateAndValidateSignal(candle, message, symbol, bid, ask);
+            const { signal, reason } = this.generateSignals({ ...candle, symbol, bid, ask });
+            console.log(`[Signal] ${symbol}: ${signal ?? reason} (${STRATEGY.ID})`);
             if (signal) {
                 await this.executeTrade(signal, symbol, bid, ask, candle.indicators || {});
             }
@@ -327,6 +246,7 @@ class TradingService {
             quotePerCurrency = (Number(conversion.snapshot.bid) + Number(conversion.snapshot.offer)) / 2;
         }
         if (
+            market.snapshot.marketStatus !== "TRADEABLE" ||
             market.instrument.marginFactorUnit !== "PERCENTAGE" ||
             !Number.isFinite(spread) || spread < 0 || !Number.isFinite(marginUse) || marginUse <= 0 || marginUse > 1 ||
             ![balance, availableMargin, entryPrice, stopLossDistance, minSize, sizeStep, leverage, riskPct, quotePerCurrency].every(
@@ -349,23 +269,28 @@ class TradingService {
         return symbol.includes("JPY") ? 0.01 : 0.0001;
     }
 
-    generateSignals(symbol, h4Data, h4Indicators, h1Indicators, m15Indicators, trendAnalysis, bid, ask, timestampMs = Date.now()) {
-        if (!this.validateIndicatorData(h4Data, h4Indicators, h1Indicators, m15Indicators, trendAnalysis)) {
-            return { signal: null };
+    generateSignals({ symbol, bars, bid, ask, indicators } = {}) {
+        if (!this.getActiveSymbols().includes(symbol)) return { signal: null, reason: "inactive_session" };
+        const atr = indicators?.signalAtr;
+        if (!this.validatePrices(bid, ask, symbol) || !Number.isFinite(atr) || atr <= 0 || !Array.isArray(bars) || bars.length < Math.max(STRATEGY.LOOKBACK + 1, ATR.PERIOD + 1)) {
+            return { signal: null, reason: "invalid_data" };
         }
-        const profileStatus = this.isAutoresearchProfileActive(symbol, timestampMs);
-        if (!profileStatus.active) {
-            return { signal: null, reason: profileStatus.reason, buyScore: 0, sellScore: 0 };
+        const last = bars.at(-1);
+        const boundary = Math.floor(Date.now() / SCHEDULE.ANALYSIS_MS) * SCHEDULE.ANALYSIS_MS;
+        if (last.timestamp + SCHEDULE.ANALYSIS_MS !== boundary) return { signal: null, reason: "unclosed_or_stale_bar" };
+        const window = bars.slice(-STRATEGY.LOOKBACK - 1);
+        if (window.some((bar) => ![bar.open, bar.high, bar.low, bar.close].every((value) => Number.isFinite(value) && value > 0) || bar.high < Math.max(bar.open, bar.close) || bar.low > Math.min(bar.open, bar.close))) {
+            return { signal: null, reason: "invalid_bars" };
         }
-        // this.logMarketConditions(symbol, bid, ask, h4Indicators, h1Indicators, m15Indicators, trendAnalysis);
-        const buyConditions = this.generateBuyConditions(h4Indicators, h1Indicators, m15Indicators, trendAnalysis, bid);
-        const sellConditions = this.generateSellConditions(h4Indicators, h1Indicators, m15Indicators, trendAnalysis, ask);
-        const { signal, buyScore, sellScore } = this.evaluateSignals(buyConditions, sellConditions);
-        return {
-            signal,
-            buyScore,
-            sellScore,
-        };
+        const body = Math.abs(last.close - last.open);
+        const range = last.high - last.low;
+        if (!(range > 0) || body / range < STRATEGY.MIN_BODY_FRACTION || body / atr < STRATEGY.MIN_BODY_ATR || (ask - bid) / atr > STRATEGY.MAX_SPREAD_ATR) {
+            return { signal: null, reason: "weak_move_or_wide_spread" };
+        }
+        const previous = window.slice(0, -1);
+        const buy = last.close > last.open && last.close > Math.max(...previous.map((bar) => bar.high));
+        const sell = last.close < last.open && last.close < Math.min(...previous.map((bar) => bar.low));
+        return { signal: buy ? "buy" : sell ? "sell" : null, reason: "breakout" };
     }
 
     async updateTrailingStopIfNeeded(position) {
