@@ -3,6 +3,7 @@ import axios from "axios";
 
 let cst, xsecurity;
 let sessionStartTime = Date.now();
+const http = axios.create({ timeout: 15_000 });
 
 // Base headers for API requests
 export const getHeaders = (includeContentType = false) => {
@@ -18,7 +19,7 @@ export const getHeaders = (includeContentType = false) => {
 // Start a new session with the API
 export const startSession = async () => {
     try {
-        const response = await axios.post(
+        const response = await http.post(
             `${API.BASE_URL}/session`,
             {
                 identifier: API.IDENTIFIER,
@@ -33,27 +34,21 @@ export const startSession = async () => {
         const now = new Date();
         const date = now.toLocaleDateString();
         const time = now.toLocaleTimeString();
-        console.log(`<========= Session started at ${date} ${time} =========>\n`, response.data, "\n\n");
+        console.log(`[Session] Started at ${date} ${time}`);
 
         // Store the session tokens
         cst = response.headers["cst"];
         xsecurity = response.headers["x-security-token"];
 
         if (!cst || !xsecurity) {
-            console.error("Warning: Session tokens not received in response headers");
-            console.log("Response headers:", response.headers);
+            throw new Error("Session tokens not received");
         }
 
-        console.log("cst:", cst, "\nxsecurity:", xsecurity, "\n");
+        sessionStartTime = Date.now();
 
         return response.data;
     } catch (error) {
         console.error("Failed to start session:", error.response ? error.response.data : error.message);
-        console.log("Request config:", error.config);
-        if (error.response) {
-            console.log("Response status:", error.response.status);
-            console.log("Response headers:", error.response.headers);
-        }
         throw error;
     }
 };
@@ -61,10 +56,8 @@ export const startSession = async () => {
 // ping
 export const pingSession = async () => {
     try {
-        const response = await axios.get(`${API.BASE_URL}/ping`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/ping`, { headers: getHeaders() });
         console.log("Ping response:", response.data);
-        console.log(`securityToken: ${xsecurity}`);
-        console.log(`CST: ${cst}`);
     } catch (error) {
         console.error(`Error pinging session: ${error.message}`);
         throw error;
@@ -75,9 +68,9 @@ export const pingSession = async () => {
 export const refreshSession = async () => {
     if (Date.now() - sessionStartTime < 8.5 * 60 * 1000) return;
     try {
-        const response = await axios.get(`${API.BASE_URL}/session`, { headers: getHeaders() });
-        cst = response.headers["cst"];
-        xsecurity = response.headers["x-security-token"];
+        const response = await http.get(`${API.BASE_URL}/session`, { headers: getHeaders() });
+        cst = response.headers["cst"] ?? cst;
+        xsecurity = response.headers["x-security-token"] ?? xsecurity;
         sessionStartTime = Date.now();
         console.log("Session tokens refreshed");
     } catch (error) {
@@ -89,7 +82,7 @@ export const refreshSession = async () => {
 // Get session details
 export const getSeesionDetails = async () => {
     try {
-        const response = await axios.get(`${API.BASE_URL}/session`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/session`, { headers: getHeaders() });
         console.log("session details:", response.data);
     } catch (error) {
         console.error("session details:", error.response?.data || error.message);
@@ -99,7 +92,7 @@ export const getSeesionDetails = async () => {
 // Get account information
 export const getAccountInfo = async () => {
     try {
-        const response = await axios.get(`${API.BASE_URL}/accounts`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/accounts`, { headers: getHeaders() });
         // console.log("<========= Account info received =========>\n", response.data, "\n\n");
         return response.data;
     } catch (error) {
@@ -113,7 +106,7 @@ export const getActivityHistory = async (from, to) => {
     try {
         // fetch("/history/activity?from=2022-01-17T15:09:47&to=2022-01-17T15:10:05&lastPeriod=600&detailed=true&dealId={{dealId}}&filter=source!=DEALER;type!=POSITION;status==REJECTED;epic==OIL_CRUDE,GOLD")
         console.log(`<========= Getting activity history from ${from} to ${to} =========>\n`);
-        const response = await axios.get(`${API.BASE_URL}/history/transactions`, {
+        const response = await http.get(`${API.BASE_URL}/history/transactions`, {
             headers: getHeaders(),
             params: {
                 from,
@@ -142,7 +135,7 @@ function formatIsoNoMs(date) {
 // Get available markets
 export const getMarkets = async () => {
     try {
-        const response = await axios.get(`${API.BASE_URL}/markets?searchTerm=EURUSD`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/markets?searchTerm=EURUSD`, { headers: getHeaders() });
         console.log("<========= Markets received =========>\n", response.data, "\n\n");
         // Ensure we return an array of markets
         return Array.isArray(response.data.markets) ? response.data.markets : [];
@@ -155,7 +148,7 @@ export const getMarkets = async () => {
 // Get market details for a symbol
 export async function getMarketDetails(symbol) {
     try {
-        const response = await axios.get(`${API.BASE_URL}/markets/${symbol}`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/markets/${symbol}`, { headers: getHeaders() });
         console.log(`Market details for ${symbol}:`, response.data);
         return response.data;
     } catch (error) {
@@ -167,7 +160,7 @@ export async function getMarketDetails(symbol) {
 // Get open positions
 export const getOpenPositions = async () => {
     try {
-        const response = await axios.get(`${API.BASE_URL}/positions`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/positions`, { headers: getHeaders() });
         console.log("<========= Open positions received =========>\n", response.data, "\n\n");
         return response.data;
     } catch (error) {
@@ -188,11 +181,13 @@ export async function getHistorical(symbol, resolution, count, from = null, to =
                 MINUTE: 1 * 60 * 1000,
                 MINUTE_5: 5 * 60 * 1000,
                 MINUTE_15: 15 * 60 * 1000,
+                MINUTE_30: 30 * 60 * 1000,
                 HOUR: 1 * 60 * 60 * 1000,
                 HOUR_4: 4 * 60 * 60 * 1000,
                 DAY: 24 * 60 * 60 * 1000,
             };
-            const stepMs = resolutionToMs[resolution] || resolutionToMs.m1;
+            const stepMs = resolutionToMs[resolution];
+            if (!stepMs) throw new Error(`Unsupported resolution: ${resolution}`);
             const fromMs = nowMs - count * stepMs;
 
             // “2025-04-24T00:00:00”
@@ -201,7 +196,7 @@ export async function getHistorical(symbol, resolution, count, from = null, to =
 
         console.log(`from=${from} to=${to} in resolution=${resolution}`);
 
-        const response = await axios.get(`${API.BASE_URL}/prices/${symbol}?resolution=${resolution}&max=${count}&from=${from}&to=${to}`, {
+        const response = await http.get(`${API.BASE_URL}/prices/${symbol}?resolution=${resolution}&max=${count}&from=${from}&to=${to}`, {
             headers: getHeaders(true),
         });
 
@@ -258,7 +253,7 @@ export async function placeOrder(symbol, direction, size, level, orderType = "LI
             // "quoteId": null
         };
 
-        const response = await axios.post(`${API.BASE_URL}/workingorders`, order, {
+        const response = await http.post(`${API.BASE_URL}/workingorders`, order, {
             headers: getHeaders(true),
         });
 
@@ -273,16 +268,22 @@ export async function placeOrder(symbol, direction, size, level, orderType = "LI
     }
 }
 
-// Update trailing stop
-export async function updateTrailingStop(positionId, stopLevel) {
+// Move the ordinary stop loss; unsupported broker trailing is handled by the service.
+export async function updateTrailingStop(positionId, stopLevel, profitLevel) {
     try {
+        if (profitLevel === undefined) {
+            const result = await getOpenPositions();
+            const position = result.positions?.find((item) => item.position?.dealId === positionId)?.position;
+            if (!position) throw new Error(`Position not found: ${positionId}`);
+            profitLevel = position.profitLevel;
+        }
         console.log(`Updating trailing stop for position ${positionId} to ${stopLevel}`);
 
-        const response = await axios.put(
+        const response = await http.put(
             `${API.BASE_URL}/positions/${positionId}`,
             {
-                trailingStop: true,
-                stopLevel,
+                stopLevel: Number(stopLevel),
+                ...(Number(profitLevel) > 0 ? { profitLevel: Number(profitLevel) } : {}),
             },
             {
                 headers: getHeaders(true),
@@ -298,7 +299,7 @@ export async function updateTrailingStop(positionId, stopLevel) {
 }
 
 export const enableTrailingStop = async (dealId, stopDistance, profitLevel) => {
-    const response = await axios.put(
+    const response = await http.put(
         `${API.BASE_URL}/positions/${dealId}`,
         {
             trailingStop: true,
@@ -312,13 +313,13 @@ export const enableTrailingStop = async (dealId, stopDistance, profitLevel) => {
 };
 
 export const getWorkingOrders = async () => {
-    const response = await axios.get(`${API.BASE_URL}/workingorders`, { headers: getHeaders() });
+    const response = await http.get(`${API.BASE_URL}/workingorders`, { headers: getHeaders() });
 
     return response.data;
 };
 
 export const cancelWorkingOrder = async (dealId) => {
-    const response = await axios.delete(`${API.BASE_URL}/workingorders/${dealId}`, {
+    const response = await http.delete(`${API.BASE_URL}/workingorders/${dealId}`, {
         headers: getHeaders(),
     });
 
@@ -326,7 +327,7 @@ export const cancelWorkingOrder = async (dealId) => {
 };
 
 export async function closePosition(dealId) {
-    const response = await axios.delete(`${API.BASE_URL}/positions/${dealId}`, { headers: getHeaders(true) });
+    const response = await http.delete(`${API.BASE_URL}/positions/${dealId}`, { headers: getHeaders(true) });
     const confirmation = await getDealConfirmation(response.data.dealReference);
     if (confirmation.dealStatus !== "ACCEPTED") {
         throw new Error(`Position close rejected: ${confirmation.reason || confirmation.status}`);
@@ -355,7 +356,7 @@ export async function placePosition(symbol, direction, size, level, stopLevel, p
 
         console.log("Sending position request:", position);
 
-        const response = await axios.post(`${API.BASE_URL}/positions`, position, { headers: getHeaders(true) });
+        const response = await http.post(`${API.BASE_URL}/positions`, position, { headers: getHeaders(true) });
 
         console.log("Position created successfully:", response.data);
         return response.data;
@@ -369,7 +370,7 @@ export async function placePosition(symbol, direction, size, level, stopLevel, p
 export async function getDealConfirmation(dealReference) {
     try {
         console.log(`Getting confirmation for deal: ${dealReference}`);
-        const response = await axios.get(`${API.BASE_URL}/confirms/${dealReference}`, { headers: getHeaders() });
+        const response = await http.get(`${API.BASE_URL}/confirms/${dealReference}`, { headers: getHeaders() });
         console.log("[DealConfirmation]", response.data);
         return response.data;
     } catch (error) {
