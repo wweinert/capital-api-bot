@@ -6,43 +6,61 @@ const { WS_URL, KEY: API_KEY } = API;
 class WebSocketService {
     constructor() {
         this.ws = null;
+        this.reconnectTimeout = null;
+        this.heartbeatInterval = null;
+        this.shouldReconnect = false;
     }
 
     connect(tokens, symbols, messageHandler) {
+        this.disconnect();
+        this.shouldReconnect = true;
         const { cst, xsecurity } = tokens;
         const wsUrl = `${WS_URL}/connect`;
 
         const connectWS = () => {
-            this.ws = new WebSocket(wsUrl, {
+            if (!this.shouldReconnect) return;
+            const socket = new WebSocket(wsUrl, {
                 headers: {
                     "X-SECURITY-TOKEN": xsecurity,
                     "X-CAP-API-KEY": API_KEY,
                     CST: cst,
                 },
             });
+            this.ws = socket;
 
-            this.ws.on("open", () => {
+            socket.on("open", () => {
+                if (!this.shouldReconnect || this.ws !== socket) return;
                 console.log("WebSocket connected");
 
                 const subscriptionMessage = {
-                    destination: "OHLCMarketData.subscribe",
+                    destination: "marketData.subscribe",
                     correlationId: "1",
                     cst,
                     securityToken: xsecurity,
                     payload: { epics: symbols },
                 };
-                this.ws.send(JSON.stringify(subscriptionMessage));
+                socket.send(JSON.stringify(subscriptionMessage));
+                this.heartbeatInterval = setInterval(() => {
+                    if (socket.readyState !== WebSocket.OPEN) return;
+                    socket.send(JSON.stringify({ destination: "ping", correlationId: "ping", cst, securityToken: xsecurity }));
+                }, 4 * 60 * 1000);
             });
 
-            this.ws.on("message", messageHandler);
-
-            this.ws.on("error", (error) => {
-                console.error("WebSocket error:", error);
+            socket.on("message", (data) => {
+                if (this.shouldReconnect && this.ws === socket) messageHandler(data);
             });
 
-            this.ws.on("close", () => {
+            socket.on("error", (error) => {
+                console.error("WebSocket error:", error.message);
+            });
+
+            socket.on("close", () => {
+                if (this.ws !== socket) return;
+                clearInterval(this.heartbeatInterval);
+                this.heartbeatInterval = null;
+                if (!this.shouldReconnect) return;
                 console.log("WebSocket disconnected, attempting to reconnect in 5s...");
-                setTimeout(connectWS, 5000);
+                this.reconnectTimeout = setTimeout(connectWS, 5000);
             });
         };
 
@@ -51,9 +69,15 @@ class WebSocketService {
     }
 
     disconnect() {
+        this.shouldReconnect = false;
+        clearTimeout(this.reconnectTimeout);
+        clearInterval(this.heartbeatInterval);
+        this.reconnectTimeout = null;
+        this.heartbeatInterval = null;
         if (this.ws) {
-            this.ws.close();
+            const socket = this.ws;
             this.ws = null;
+            socket.close();
         }
     }
 }

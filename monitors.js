@@ -1,10 +1,119 @@
 import { getOpenPositions, getWorkingOrders, cancelWorkingOrder, closePosition } from "./api.js";
-import { RISK } from "./config.js";
+import { RISK, TRADING } from "./config.js";
 
 import tradingService from "./services/trading.js";
-import webSocketService from "./services/websocket.js";
 
 import logger from "./utils/logger.js";
+
+const closingPositions = new Map();
+
+// Every exit shares the existing API call and keeps its accepted result until reconciliation.
+async function closePositionOnce(dealId) {
+    let closing = closingPositions.get(dealId);
+    if (!closing) {
+        closing = { confirmed: false };
+        closing.promise = closePosition(dealId)
+            .then((confirmation) => {
+                closing.confirmed = true;
+                return confirmation;
+            })
+            .catch((error) => {
+                closingPositions.delete(dealId);
+                throw error;
+            });
+        closingPositions.set(dealId, closing);
+    }
+    return closing.promise;
+}
+
+// Price distances are fractions of the position's actual entry-to-TP distance.
+const PROFIT_MONITOR = {
+    ACTIVATE_AT: 0.2,
+    MIN_PROFIT: 0.02,
+    TRAIL_AT: 0.33,
+    TRAIL_DISTANCE: 0.15,
+    MAX_GIVEBACK: 0.125,
+    GIVEBACK_FRACTION: 0.5,
+    MIN_PULLBACK: 0.08,
+    PULLBACK_FRACTION: 0.25,
+    MOMENTUM_WINDOW_MS: 30_000,
+    STALL_MS: 60_000,
+    MAX_QUOTE_AGE_MS: 30_000,
+    RETRY_MS: 15_000,
+};
+
+export async function monitorProfit(bot, positions) {
+    if (bot.monitorInProgress || !Array.isArray(positions)) return;
+    const c = PROFIT_MONITOR;
+    const states = (bot.profitMonitorStates ??= new Map());
+    const activeIds = new Set(positions.map((item) => item?.position?.dealId));
+    for (const id of states.keys()) if (!activeIds.has(id)) states.delete(id);
+
+    for (const item of positions) {
+        const { position, market } = item ?? {};
+        const { dealId, direction } = position ?? {};
+        if (!dealId || !TRADING.SYMBOLS.includes(market?.epic) || !["BUY", "SELL"].includes(direction)) continue;
+        if (market.marketStatus && market.marketStatus !== "TRADEABLE") continue;
+        const entry = Number(position.level);
+        const target = Number(position.profitLevel);
+        const bid = Number(market.bid);
+        const ask = Number(market.offer ?? market.ask);
+        const time = parseOpenTimeMs(market.updateTimeUTC);
+        if (![entry, target, bid, ask, time].every(Number.isFinite) || entry <= 0 || target <= 0 || bid <= 0 || ask < bid) continue;
+        if (Date.now() - time > c.MAX_QUOTE_AGE_MS || time > Date.now() + 1000) continue;
+        const sign = direction === "BUY" ? 1 : -1;
+        const distance = sign * (target - entry);
+        if (distance <= 0) continue;
+
+        let state = states.get(dealId);
+        if (!state || state.entry !== entry || state.sign !== sign) {
+            state = { entry, sign, distance, peak: 0, peakAt: time, floor: 0, samples: [], lastTime: 0 };
+            states.set(dealId, state);
+        }
+        if (state.closed || time <= state.lastTime) continue;
+        // A feed gap invalidates momentum history, but does not erase earned profit.
+        if (time - state.lastTime > 3 * c.MOMENTUM_WINDOW_MS) state.samples = [];
+        state.lastTime = time;
+        const profit = sign * ((sign === 1 ? bid : ask) - entry) / state.distance;
+        if (profit > state.peak) {
+            state.peak = profit;
+            state.peakAt = time;
+        }
+        const mid = (bid + ask) / 2;
+        state.samples.push({ time, mid });
+        state.samples = state.samples.filter((sample) => time - sample.time <= 3 * c.MOMENTUM_WINDOW_MS);
+        if (state.peak < c.ACTIVATE_AT || state.closing) continue;
+
+        const spread = 2 * (ask - bid) / state.distance;
+        const trail = Math.max(c.TRAIL_DISTANCE, spread);
+        state.floor = Math.max(state.floor, c.MIN_PROFIT, state.peak >= c.TRAIL_AT ? state.peak - trail : 0);
+        const pullback = state.peak - profit;
+        let reason = profit <= state.floor ? "profit_floor" : null;
+        if (pullback >= Math.max(c.MAX_GIVEBACK, state.peak * c.GIVEBACK_FRACTION, spread)) reason = "profit_giveback";
+
+        const start = state.samples[0];
+        const middle = state.samples.find((sample) => sample.time >= time - c.MOMENTUM_WINDOW_MS);
+        if (!reason && pullback >= Math.max(c.MIN_PULLBACK, state.peak * c.PULLBACK_FRACTION, spread) &&
+            time - state.peakAt >= c.STALL_MS && time - start.time >= 2 * c.MOMENTUM_WINDOW_MS && middle.time > start.time) {
+            const before = sign * (middle.mid - start.mid) / (middle.time - start.time);
+            const recent = sign * (mid - middle.mid) / Math.max(1, time - middle.time);
+            if (recent < 0 && recent < before) reason = "momentum_fading";
+        }
+        if (!reason || Date.now() - (state.lastCloseAttempt ?? 0) < c.RETRY_MS) continue;
+
+        state.closing = true;
+        state.lastCloseAttempt = Date.now();
+        try {
+            await closePositionOnce(dealId);
+            state.closed = true;
+            logger.info(`[ProfitMonitor] Closed ${market.epic}: ${reason}, peak=${(state.peak * 100).toFixed(1)}% of TP distance`);
+        } catch (error) {
+            logger.error(`[ProfitMonitor] Could not close ${market.epic}: ${error.message}`);
+        } finally {
+            state.closing = false;
+        }
+    }
+}
 
 export async function startMonitorOpenTrades(bot, intervalMs = 20 * 1000) {
     logger.info(`[Monitoring] Checking open trades at ${new Date().toISOString()}`);
@@ -37,18 +146,24 @@ export async function trailingStopCheck() {
         const positions = await getOpenPositions();
 
         for (const item of positions?.positions || []) {
-            const position = item.position;
-            const market = item.market;
+            try {
+                const position = item?.position;
+                const market = item?.market;
+                if (!position || closingPositions.has(position.dealId)) continue;
 
-            await tradingService.updateTrailingStopIfNeeded({
-                symbol: market?.epic ?? position?.epic,
-                dealId: position?.dealId,
-                direction: position?.direction,
-                entryPrice: position?.level,
-                takeProfit: position?.profitLevel,
-                currentPrice: position?.direction === "BUY" ? market?.bid : market?.offer ?? market?.ask,
-                trailingStop: position?.trailingStop,
-            });
+                await tradingService.updateTrailingStopIfNeeded({
+                    symbol: market?.epic ?? position?.epic,
+                    dealId: position?.dealId,
+                    direction: position?.direction,
+                    entryPrice: position?.level,
+                    takeProfit: position?.profitLevel,
+                    currentPrice: position?.direction === "BUY" ? market?.bid : market?.offer ?? market?.ask,
+                    trailingStop: position?.trailingStop,
+                    stopLevel: position?.stopLevel,
+                });
+            } catch (error) {
+                logger.error(`[Monitoring] Trailing stop failed for ${item?.position?.dealId ?? "unknown"}: ${error.message}`);
+            }
         }
     } catch (error) {
         logger.error(`[Monitoring] Trailing stop error: ${error.message}`);
@@ -56,16 +171,22 @@ export async function trailingStopCheck() {
 }
 
 async function cancelOrders(shouldCancel) {
-    const result = await getWorkingOrders();
-    const orders = result?.workingOrders || [];
+    try {
+        const result = await getWorkingOrders();
+        const orders = result?.workingOrders || [];
 
-    for (const item of orders) {
-        const order = item?.workingOrderData;
-        if (!order?.dealId || !(await shouldCancel(order))) {
-            continue;
+        for (const item of orders) {
+            const order = item?.workingOrderData;
+            try {
+                if (!order?.dealId || !(await shouldCancel(order))) continue;
+                await cancelWorkingOrder(order.dealId);
+                logger.info(`[Orders] Cancelled ${order.epic}`);
+            } catch (error) {
+                logger.error(`[Orders] Could not cancel ${order?.dealId ?? "unknown"}: ${error.message}`);
+            }
         }
-        await cancelWorkingOrder(order.dealId);
-        logger.info(`[Orders] Cancelled ${order.epic}`);
+    } catch (error) {
+        logger.error(`[Orders] Could not read working orders: ${error.message}`);
     }
 }
 
@@ -100,8 +221,12 @@ export async function dailyFlatCheck(bot) {
                 continue;
             }
 
-            await closePosition(dealId);
-            logger.info(`[DailyFlat] Closed ${symbol} before UTC day rollover at/after minute ${closeMinute}`);
+            try {
+                await closePositionOnce(dealId);
+                logger.info(`[DailyFlat] Closed ${symbol} before UTC day rollover at/after minute ${closeMinute}`);
+            } catch (error) {
+                logger.error(`[DailyFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
+            }
         }
     } catch (error) {
         logger.error("[DailyFlat] Error closing positions before UTC day rollover:", error);
@@ -128,8 +253,12 @@ export async function weekendFlatCheck(bot) {
                 continue;
             }
 
-            await closePosition(dealId);
-            logger.info(`[WeekendFlat] Closed ${symbol} before weekend at/after Friday ${closeHour}:00 UTC`);
+            try {
+                await closePositionOnce(dealId);
+                logger.info(`[WeekendFlat] Closed ${symbol} before weekend at/after Friday ${closeHour}:00 UTC`);
+            } catch (error) {
+                logger.error(`[WeekendFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
+            }
         }
     } catch (error) {
         logger.error("[WeekendFlat] Error closing positions before weekend:", error);
@@ -165,8 +294,12 @@ export async function maxHoldCheck(bot) {
                     logger.error(`[Bot] Missing dealId for ${pos?.market?.epic}, cannot close.`);
                     continue;
                 }
-                await closePosition(dealId);
-                logger.info(`[Bot] Closed position ${pos?.market?.epic} after ${minutesHeld.toFixed(1)} minutes (max hold: ${maxHoldMinutes})`);
+                try {
+                    await closePositionOnce(dealId);
+                    logger.info(`[Bot] Closed position ${pos?.market?.epic} after ${minutesHeld.toFixed(1)} minutes (max hold: ${maxHoldMinutes})`);
+                } catch (error) {
+                    logger.error(`[MaxHold] Could not close ${symbol} (${dealId}): ${error.message}`);
+                }
             }
         }
     } catch (error) {
@@ -191,9 +324,14 @@ export function logDeals(bot) {
 
         try {
             const res = await getOpenPositions();
-            const positions = Array.isArray(res?.positions) ? res.positions : [];
-
+            if (!Array.isArray(res?.positions)) throw new Error("Invalid open-position snapshot");
+            const positions = res.positions;
             const brokerDealIds = positions.map((position) => position?.position?.dealId ?? position?.dealId).filter(Boolean);
+            const activeIds = new Set(brokerDealIds);
+            for (const [dealId, closing] of closingPositions) {
+                if (closing.confirmed && !activeIds.has(dealId)) closingPositions.delete(dealId);
+            }
+            await monitorProfit(bot, positions);
 
             for (const dealId of brokerDealIds) {
                 if (!bot.openedBrockerDealIds.includes(dealId)) {
@@ -244,43 +382,4 @@ function parseOpenTimeMs(openTime) {
     }
 
     return NaN;
-}
-
-export async function startWebSocket(bot) {
-    try {
-        const activeSymbols = await bot.getActiveSymbols();
-        // Initialize price tracker for all active symbols
-        bot.latestPrices = {};
-        activeSymbols.forEach((symbol) => {
-            bot.latestPrices[symbol] = { analyzeSymbol: null, ask: null, ts: null };
-        });
-
-        webSocketService.connect(bot.tokens, activeSymbols, (data) => {
-            const msg = JSON.parse(data.toString());
-            const { payload } = msg;
-            const epic = payload?.epic;
-            if (!epic) return;
-
-            bot.latestCandles[epic] = { latest: payload };
-
-            // Update bid or ask based on priceType
-            if (!bot.latestPrices[epic]) {
-                bot.latestPrices[epic] = { bid: null, ask: null, ts: null };
-            }
-
-            if (payload.priceType === "bid") {
-                bot.latestPrices[epic].bid = payload.c;
-            } else if (payload.priceType === "ask") {
-                bot.latestPrices[epic].ask = payload.c;
-            }
-
-            bot.latestPrices[epic].ts = Date.now();
-            // Only log when we have both bid and ask
-            if (bot.latestPrices[epic].bid !== null && bot.latestPrices[epic].ask !== null) {
-                logger.debug(`[WebSocket] ${epic} - bid: ${bot.latestPrices[epic].bid}, ask: ${bot.latestPrices[epic].ask}`);
-            }
-        });
-    } catch (error) {
-        logger.error("[bot.js] WebSocket message processing error:", error.message);
-    }
 }

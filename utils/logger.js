@@ -1,13 +1,7 @@
 import fs from "fs";
 import path from "path";
 
-// Ensure logs directory exists
-if (!fs.existsSync("./logs")) {
-    fs.mkdirSync("./logs");
-}
-
-// Create a write stream for price logs
-const priceLogStream = fs.createWriteStream(path.join("./logs", `prices_${new Date().toISOString().split("T")[0]}.log`), { flags: "a" });
+let priceLogStream;
 function safeError(error) {
     if (!error) return "";
     if (!(error instanceof Error)) return String(error);
@@ -31,10 +25,14 @@ const logger = {
 
     error: (message, error) => {
         const timestamp = new Date().toISOString();
-        console.error(`[ERROR] ${timestamp} - ${message}`, error || "");
+        console.error(`[ERROR] ${timestamp} - ${message}`, safeError(error));
     },
 
     price: (symbol, bid, ask) => {
+        if (!priceLogStream) {
+            fs.mkdirSync("./logs", { recursive: true });
+            priceLogStream = fs.createWriteStream(path.join("./logs", `prices_${new Date().toISOString().split("T")[0]}.log`), { flags: "a" });
+        }
         const timestamp = new Date().toISOString();
         console.log(`[PRICE] ${timestamp} - ${symbol}: Bid: ${bid} | Ask: ${ask}`);
         priceLogStream.write(`${timestamp},${symbol},${bid},${ask}\n`);

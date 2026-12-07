@@ -9,7 +9,6 @@ import {
     getMarketDetails,
     getDealConfirmation,
 } from "../api.js";
-const { RISK_PER_TRADE } = TRADING;
 
 const AUTORESEARCH_ENTRY_PROFILE = {
     id: "candidate_25881",
@@ -23,7 +22,6 @@ const AUTORESEARCH_ENTRY_PROFILE = {
     bbTolerance: 0.00137,
     stopAtrMultiplier: 2.43,
     rewardRisk: 2.4,
-    marginUse: 0.9,
 };
 
 class TradingService {
@@ -63,7 +61,13 @@ class TradingService {
     }
 
     validateIndicatorData(h4Data, h4Indicators, h1Indicators, m15Indicators, trendAnalysis) {
-        if (!h4Data || !h4Indicators || !h1Indicators || !m15Indicators || !trendAnalysis) {
+        const values = [
+            h4Indicators?.macd?.histogram,
+            h1Indicators?.ema9, h1Indicators?.ema21,
+            m15Indicators?.rsi, m15Indicators?.atr,
+            m15Indicators?.bb?.lower, m15Indicators?.bb?.upper,
+        ];
+        if (!Array.isArray(h4Data) || !h4Data.length || !trendAnalysis || !values.every(Number.isFinite) || !(m15Indicators.atr > 0)) {
             console.log("[Signal] Missing required indicators data");
             return false;
         }
@@ -94,6 +98,8 @@ class TradingService {
 
     getSignalTimestampMs(message) {
         const raw = message?.timestamp || message?.snapshotTimeUTC || message?.snapshotTime || message?.updateTimeUTC || message?.updateTime;
+        const numeric = Number(raw);
+        if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? numeric * 1000 : numeric;
         const parsed = raw ? Date.parse(raw) : NaN;
         return Number.isFinite(parsed) ? parsed : Date.now();
     }
@@ -103,7 +109,16 @@ class TradingService {
         if (!AUTORESEARCH_ENTRY_PROFILE.symbols.includes(upperSymbol)) {
             return { active: false, reason: "symbol_not_in_profile" };
         }
-        const hourUtc = new Date(timestampMs).getUTCHours();
+        const now = new Date(timestampMs);
+        const hourUtc = now.getUTCHours();
+        const minuteUtc = hourUtc * 60 + now.getUTCMinutes();
+        if (now.getUTCDay() === 0 || now.getUTCDay() === 6) return { active: false, reason: "weekend" };
+        if (RISK.DAILY_FORCED_CLOSE_UTC && minuteUtc >= Math.min(RISK.DAILY_LAST_ENTRY_MINUTE_UTC, RISK.DAILY_CLOSE_MINUTE_UTC)) {
+            return { active: false, reason: "daily_entry_cutoff" };
+        }
+        if (RISK.WEEKEND_FLAT && now.getUTCDay() === 5 && hourUtc >= Math.min(RISK.FRIDAY_LAST_ENTRY_HOUR_UTC, RISK.FRIDAY_CLOSE_HOUR_UTC)) {
+            return { active: false, reason: "friday_entry_cutoff" };
+        }
         if (!AUTORESEARCH_ENTRY_PROFILE.allowedHoursUtc.includes(hourUtc)) {
             return { active: false, reason: `outside_profile_hours_${hourUtc}` };
         }
@@ -155,7 +170,7 @@ class TradingService {
         try {
             await this.executePosition(signal, symbol, params);
         } catch (error) {
-            console.error(`[TradeExecution] Failed for ${symbol}:`, error);
+            console.error(`[TradeExecution] Failed for ${symbol}:`, error.message);
             throw error;
         }
     }
@@ -211,7 +226,7 @@ class TradingService {
             }
             return position;
         } catch (error) {
-            console.error(`[Position] Failed for ${symbol}:`, error);
+            console.error(`[Position] Failed for ${symbol}:`, error.message);
             throw error;
         }
     }
@@ -258,8 +273,8 @@ class TradingService {
             const atr = tr.slice(-14).reduce((sum, val) => sum + val, 0) / 14;
             return atr;
         } catch (error) {
-            console.error("[ATR] Error:", error);
-            return 0.001;
+            console.error("[ATR] Error:", error.message);
+            throw error;
         }
     }
 
@@ -290,13 +305,18 @@ class TradingService {
             const bid = candle.bid ?? candle.closePrice?.bid;
             const ask = candle.ask ?? candle.offer ?? candle.closePrice?.ask;
             if (!this.validatePrices(bid, ask, symbol)) return;
+            const quoteTime = this.getSignalTimestampMs(message);
+            if (Date.now() - quoteTime > 30_000 || quoteTime > Date.now() + 1000) {
+                console.warn(`[ProcessPrice] Stale or future quote for ${symbol}.`);
+                return;
+            }
 
             const { signal } = await this.generateAndValidateSignal(candle, message, symbol, bid, ask);
             if (signal) {
                 await this.executeTrade(signal, symbol, bid, ask, candle.indicators || {});
             }
         } catch (error) {
-            console.error(`[ProcessPrice] Error for ${symbol}:`, error);
+            console.error(`[ProcessPrice] Error for ${symbol}:`, error.message);
         } finally {
             this.processingPrice = false;
         }
@@ -310,7 +330,9 @@ class TradingService {
         const minSize = Number(market.dealingRules.minDealSize.value);
         const sizeStep = Number(market.dealingRules.minSizeIncrement.value);
         const leverage = 100 / Number(market.instrument.marginFactor);
-        const riskPct = Math.min(RISK_PER_TRADE, RISK.PER_TRADE);
+        const riskPct = TRADING.RISK_PER_TRADE;
+        const marginUse = TRADING.MAX_MARGIN_USAGE;
+        const spread = Number(market.snapshot.offer) - Number(market.snapshot.bid);
         const quote = symbol.slice(-3);
         let quotePerCurrency = 1;
         if (!account.currency) return 0;
@@ -320,6 +342,7 @@ class TradingService {
         }
         if (
             market.instrument.marginFactorUnit !== "PERCENTAGE" ||
+            !Number.isFinite(spread) || spread < 0 || !Number.isFinite(marginUse) || marginUse <= 0 || marginUse > 1 ||
             ![balance, availableMargin, entryPrice, stopLossDistance, minSize, sizeStep, leverage, riskPct, quotePerCurrency].every(
                 (value) => Number.isFinite(value) && value > 0,
             )
@@ -327,8 +350,10 @@ class TradingService {
             return 0;
 
         const riskSize = (balance * riskPct * quotePerCurrency) / stopLossDistance;
-        const marginBudget = Math.min(availableMargin, balance / TRADING.MAX_POSITIONS) * AUTORESEARCH_ENTRY_PROFILE.marginUse;
-        const marginSize = (marginBudget * leverage * quotePerCurrency) / entryPrice;
+        const marginReserve = balance * (1 - marginUse);
+        const marginBudget = Math.min(Math.max(0, availableMargin - marginReserve), (balance * marginUse) / TRADING.MAX_POSITIONS);
+        // Include the opening spread so the new position preserves the account-wide reserve.
+        const marginSize = (marginBudget * quotePerCurrency) / (entryPrice / leverage + spread);
         const size = Math.floor(Math.min(riskSize, marginSize) / sizeStep) * sizeStep;
         return size >= minSize ? size : 0;
     }
@@ -358,7 +383,7 @@ class TradingService {
     }
 
     async updateTrailingStopIfNeeded(position) {
-        const { symbol, dealId, direction, entryPrice, takeProfit, currentPrice, trailingStop } = position;
+        const { symbol, dealId, direction, entryPrice, takeProfit, currentPrice, trailingStop, stopLevel } = position;
         if ([entryPrice, takeProfit, currentPrice].some((value) => value === null || value === undefined || value === "")) return;
         const entry = Number(entryPrice);
         const target = Number(takeProfit);
@@ -376,8 +401,22 @@ class TradingService {
 
         if (!(stopDistance > 0)) return;
 
-        await enableTrailingStop(dealId, stopDistance, target);
-        console.info(`[Trail] ${symbol}: update requested at ${(favorableMove / riskDistance).toFixed(2)}R, distance=${stopDistance}`);
+        const market = await getMarketDetails(symbol);
+        const rule = market.dealingRules.minStopOrProfitDistance;
+        const minimum = rule.unit === "PERCENTAGE" ? price * Number(rule.value) / 100 : Number(rule.value);
+        const tick = 10 ** -decimals;
+        const distance = Math.ceil(Math.max(stopDistance, minimum + tick) / tick) * tick;
+        if (market.dealingRules.trailingStopsPreference === "NOT_AVAILABLE") {
+            const rawStop = direction === "BUY" ? price - distance : price + distance;
+            const roundedStop = direction === "BUY" ? Math.floor(rawStop / tick) : Math.ceil(rawStop / tick);
+            const nextStop = Number((roundedStop * tick).toFixed(decimals));
+            const previousStop = Number(stopLevel);
+            if (Number.isFinite(previousStop) && previousStop > 0 && (direction === "BUY" ? nextStop <= previousStop : nextStop >= previousStop)) return;
+            await updateTrailingStop(dealId, nextStop, target);
+        } else {
+            await enableTrailingStop(dealId, distance, target);
+        }
+        console.info(`[Trail] ${symbol}: update requested at ${(favorableMove / riskDistance).toFixed(2)}R, distance=${distance}`);
     }
 }
 

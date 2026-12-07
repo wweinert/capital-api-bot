@@ -17,7 +17,8 @@ export const TRADING = {
 
     // Position sizing and risk management
     LEVERAGE: 30,
-    RISK_PER_TRADE: 0.02,
+    RISK_PER_TRADE: 0.03,
+    MAX_MARGIN_USAGE: 0.9,
     MAX_POSITIONS: 5,
     PROFIT_THRESHOLD: 0.05,
     POSITION_SIZE_INCREASE: 0.5,
@@ -50,6 +51,8 @@ export const RISK = {
 
 // Technical Analysis Configuration
 export const ANALYSIS = {
+    INTERVAL_MS: 15 * 60 * 1000,
+
     // Multi-Timeframe Strategy
     TIMEFRAMES: {
         TREND: "HOUR_4", // Trend direction
@@ -100,7 +103,7 @@ export const ANALYSIS = {
 
     // Risk Management
     RISK: {
-        PER_TRADE: 0.02, // 2% risk per trade
+        PER_TRADE: 0.03,
         REWARD_RATIO: 2.0, // Target 2:1 reward/risk
         PARTIAL_TAKE_PROFIT: 0.5, // Take 50% profit at 1:1
     },
@@ -132,3 +135,26 @@ export const DEV = {
 
 // For convenience in error messages and logging
 export const VERSION = "1.0.0";
+
+export const SESSIONS_v2 = {
+    sydney: {
+        START: "22:00",
+        END: "07:00",
+        SYMBOLS: ["USDJPY", "GBPUSD", "AUDJPY", "EURUSD", "USDCHF"],
+    },
+    tokyo: {
+        START: "00:00",
+        END: "09:00",
+        SYMBOLS: ["USDCHF", "AUDUSD", "EURJPY", "EURUSD", "AUDJPY"],
+    },
+    london: {
+        START: "08:00",
+        END: "17:00",
+        SYMBOLS: ["EURUSD", "GBPUSD", "AUDUSD", "GBPCHF", "USDCHF"],
+    },
+    newYork: {
+        START: "13:00",
+        END: "21:00",
+        SYMBOLS: ["USDJPY", "GBPUSD", "AUDUSD", "AUDJPY", "EURJPY"],
+    },
+};
