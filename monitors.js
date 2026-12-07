@@ -3,8 +3,6 @@ import { RISK, TRADING } from "./config.js";
 
 import tradingService from "./services/trading.js";
 
-import logger from "./utils/logger.js";
-
 const closingPositions = new Map();
 
 // Every exit shares the existing API call and keeps its accepted result until reconciliation.
@@ -106,9 +104,9 @@ export async function monitorProfit(bot, positions) {
         try {
             await closePositionOnce(dealId);
             state.closed = true;
-            logger.info(`[ProfitMonitor] Closed ${market.epic}: ${reason}, peak=${(state.peak * 100).toFixed(1)}% of TP distance`);
+            console.log(`[ProfitMonitor] Closed ${market.epic}: ${reason}, peak=${(state.peak * 100).toFixed(1)}% of TP distance`);
         } catch (error) {
-            logger.error(`[ProfitMonitor] Could not close ${market.epic}: ${error.message}`);
+            console.log(`[ProfitMonitor] Could not close ${market.epic}: ${error.message}`);
         } finally {
             state.closing = false;
         }
@@ -116,13 +114,13 @@ export async function monitorProfit(bot, positions) {
 }
 
 export async function startMonitorOpenTrades(bot, intervalMs = 20 * 1000) {
-    logger.info(`[Monitoring] Checking open trades at ${new Date().toISOString()}`);
+    console.log(`[Monitoring] Checking open trades at ${new Date().toISOString()}`);
     if (bot.monitorInterval) clearInterval(bot.monitorInterval);
     if (!bot.dealIdMonitorInterval) logDeals(bot);
 
     bot.monitorInterval = setInterval(async () => {
         if (bot.monitorInProgress) {
-            logger.warn("[Monitoring] Previous monitor tick still running; skipping.");
+            console.log("[Monitoring] Previous monitor tick still running; skipping.");
             return;
         }
 
@@ -134,7 +132,7 @@ export async function startMonitorOpenTrades(bot, intervalMs = 20 * 1000) {
             await dailyFlatCheck(bot);
             await maxHoldCheck(bot);
         } catch (error) {
-            logger.error(`[Monitoring] Monitor cycle failed: ${error.message}`);
+            console.log(`[Monitoring] Monitor cycle failed: ${error.message}`);
         } finally {
             bot.monitorInProgress = false;
         }
@@ -162,11 +160,11 @@ export async function trailingStopCheck() {
                     stopLevel: position?.stopLevel,
                 });
             } catch (error) {
-                logger.error(`[Monitoring] Trailing stop failed for ${item?.position?.dealId ?? "unknown"}: ${error.message}`);
+                console.log(`[Monitoring] Trailing stop failed for ${item?.position?.dealId ?? "unknown"}: ${error.message}`);
             }
         }
     } catch (error) {
-        logger.error(`[Monitoring] Trailing stop error: ${error.message}`);
+        console.log(`[Monitoring] Trailing stop error: ${error.message}`);
     }
 }
 
@@ -180,13 +178,13 @@ async function cancelOrders(shouldCancel) {
             try {
                 if (!order?.dealId || !(await shouldCancel(order))) continue;
                 await cancelWorkingOrder(order.dealId);
-                logger.info(`[Orders] Cancelled ${order.epic}`);
+                console.log(`[Orders] Cancelled ${order.epic}`);
             } catch (error) {
-                logger.error(`[Orders] Could not cancel ${order?.dealId ?? "unknown"}: ${error.message}`);
+                console.log(`[Orders] Could not cancel ${order?.dealId ?? "unknown"}: ${error.message}`);
             }
         }
     } catch (error) {
-        logger.error(`[Orders] Could not read working orders: ${error.message}`);
+        console.log(`[Orders] Could not read working orders: ${error.message}`);
     }
 }
 
@@ -217,19 +215,19 @@ export async function dailyFlatCheck(bot) {
             }
 
             if (!dealId) {
-                logger.error(`[DailyFlat] Missing dealId for ${symbol}, cannot close.`);
+                console.log(`[DailyFlat] Missing dealId for ${symbol}, cannot close.`);
                 continue;
             }
 
             try {
                 await closePositionOnce(dealId);
-                logger.info(`[DailyFlat] Closed ${symbol} before UTC day rollover at/after minute ${closeMinute}`);
+                console.log(`[DailyFlat] Closed ${symbol} before UTC day rollover at/after minute ${closeMinute}`);
             } catch (error) {
-                logger.error(`[DailyFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
+                console.log(`[DailyFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
             }
         }
     } catch (error) {
-        logger.error("[DailyFlat] Error closing positions before UTC day rollover:", error);
+        console.log("[DailyFlat] Error closing positions before UTC day rollover:", error.response?.data?.errorCode ?? error.response?.data?.message ?? error.message);
     }
 }
 
@@ -249,19 +247,19 @@ export async function weekendFlatCheck(bot) {
             const dealId = pos?.position?.dealId ?? pos?.dealId;
             const symbol = pos?.market?.epic ?? pos?.position?.epic ?? "unknown";
             if (!dealId) {
-                logger.error(`[WeekendFlat] Missing dealId for ${symbol}, cannot close.`);
+                console.log(`[WeekendFlat] Missing dealId for ${symbol}, cannot close.`);
                 continue;
             }
 
             try {
                 await closePositionOnce(dealId);
-                logger.info(`[WeekendFlat] Closed ${symbol} before weekend at/after Friday ${closeHour}:00 UTC`);
+                console.log(`[WeekendFlat] Closed ${symbol} before weekend at/after Friday ${closeHour}:00 UTC`);
             } catch (error) {
-                logger.error(`[WeekendFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
+                console.log(`[WeekendFlat] Could not close ${symbol} (${dealId}): ${error.message}`);
             }
         }
     } catch (error) {
-        logger.error("[WeekendFlat] Error closing positions before weekend:", error);
+        console.log("[WeekendFlat] Error closing positions before weekend:", error.response?.data?.errorCode ?? error.response?.data?.message ?? error.message);
     }
 }
 
@@ -278,7 +276,7 @@ export async function maxHoldCheck(bot) {
             const openMs = parseOpenTimeMs(openRaw);
 
             if (Number.isNaN(openMs)) {
-                logger.error(`[Bot] Could not parse open time for ${pos?.market?.epic}: ${openRaw}`);
+                console.log(`[Bot] Could not parse open time for ${pos?.market?.epic}: ${openRaw}`);
                 continue;
             }
 
@@ -291,36 +289,36 @@ export async function maxHoldCheck(bot) {
 
             if (minutesHeld >= maxHoldMinutes) {
                 if (!dealId) {
-                    logger.error(`[Bot] Missing dealId for ${pos?.market?.epic}, cannot close.`);
+                    console.log(`[Bot] Missing dealId for ${pos?.market?.epic}, cannot close.`);
                     continue;
                 }
                 try {
                     await closePositionOnce(dealId);
-                    logger.info(`[Bot] Closed position ${pos?.market?.epic} after ${minutesHeld.toFixed(1)} minutes (max hold: ${maxHoldMinutes})`);
+                    console.log(`[Bot] Closed position ${pos?.market?.epic} after ${minutesHeld.toFixed(1)} minutes (max hold: ${maxHoldMinutes})`);
                 } catch (error) {
-                    logger.error(`[MaxHold] Could not close ${symbol} (${dealId}): ${error.message}`);
+                    console.log(`[MaxHold] Could not close ${symbol} (${dealId}): ${error.message}`);
                 }
             }
         }
     } catch (error) {
-        logger.error("[Bot] Error in max hold monitor:", error);
+        console.log("[Bot] Error in max hold monitor:", error.response?.data?.errorCode ?? error.response?.data?.message ?? error.message);
     }
 }
 
 export function logDeals(bot) {
     if (bot.dealIdMonitorInterval) {
-        logger.warn("[DealID Monitor] Already running; skipping start.");
+        console.log("[DealID Monitor] Already running; skipping start.");
         return;
     }
-    logger.info(`[DealID Monitor] Starting (every ${bot.checkInterval}ms)`);
+    console.log(`[DealID Monitor] Starting (every ${bot.checkInterval}ms)`);
 
     const run = async () => {
         if (bot.dealIdMonitorInProgress) {
-            logger.warn("[DealID Monitor] Previous tick still running; skipping.");
+            console.log("[DealID Monitor] Previous tick still running; skipping.");
             return;
         }
         bot.dealIdMonitorInProgress = true;
-        logger.info(`[DealID Monitor] tick ${new Date().toISOString()}`);
+        console.log(`[DealID Monitor] tick ${new Date().toISOString()}`);
 
         try {
             const res = await getOpenPositions();
@@ -344,11 +342,11 @@ export function logDeals(bot) {
             bot.openedBrockerDealIds = bot.openedBrockerDealIds.filter((id) => brokerDealIds.includes(id));
 
             if (closedDealIds.length) {
-                logger.info(`[DealID Monitor] Closed deals: ${closedDealIds.join(", ")}`);
+                console.log(`[DealID Monitor] Closed deals: ${closedDealIds.join(", ")}`);
             }
             return [];
         } catch (error) {
-            logger.error("[DealID Monitor] Error:", error);
+            console.log("[DealID Monitor] Error:", error.response?.data?.errorCode ?? error.response?.data?.message ?? error.message);
             return [];
         } finally {
             bot.dealIdMonitorInProgress = false;
