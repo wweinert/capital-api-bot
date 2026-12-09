@@ -218,7 +218,7 @@ class TradingService {
             const { signal, reason } = this.generateSignals({ ...candle, symbol, bid, ask });
             console.log(`[Signal] ${symbol}: ${signal ?? reason} (${STRATEGY.ID})`);
             if (signal) {
-                await this.executeTrade(signal, symbol, bid, ask, candle.indicators || {});
+                await this.executeTrade(signal === "buy" ? "sell" : "buy", symbol, bid, ask, candle.indicators || {});
             }
         } catch (error) {
             console.error(`[ProcessPrice] Error for ${symbol}:`, error.message);
