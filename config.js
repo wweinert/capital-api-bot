@@ -17,7 +17,7 @@ export const CONNECTION = {
 };
 
 export const PORTFOLIO = {
-    MAX_POSITIONS: 2,
+    MAX_POSITIONS: 4,
     MARGIN_USAGE: 0.9,
 };
 
