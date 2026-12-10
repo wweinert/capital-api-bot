@@ -1,5 +1,5 @@
-import { startSession, pingSession, getHistorical, getAccountInfo, getOpenPositions, getSessionTokens } from "./api.js";
-import { SYMBOLS, PORTFOLIO, TIMEFRAMES, SCHEDULE, HISTORY, CONNECTION } from "./config.js";
+import { startSession, pingSession, getHistorical, getSessionTokens } from "./api.js";
+import { SYMBOLS, PORTFOLIO, TIMEFRAMES, SCHEDULE, HISTORY, CONNECTION, QUOTES, STRATEGY, ATR, EMA } from "./config.js";
 import webSocketService from "./services/websocket.js";
 import tradingService from "./services/trading.js";
 import { calcIndicators } from "./indicators.js";
@@ -11,6 +11,8 @@ class TradingBot {
     constructor() {
         this.pingInterval = CONNECTION.SESSION_PING_MS;
         this.latestCandles = {}; // Store latest candles for each symbol
+        this.marketContexts = {};
+        this.quoteHistory = {};
         this.MONITOR_INTERVAL_MS = SCHEDULE.MONITOR_MS;
         this.checkInterval = SCHEDULE.POSITIONS_MS;
         this.openedBrockerDealIds = [];
@@ -27,30 +29,34 @@ class TradingBot {
         this.setupWebSocket(tokens);
         this.startSessionPing();
         this.startAnalysisInterval();
+        this.startSignalInterval();
         await this.startMonitorOpenTrades();
     }
 
     // Set up WebSocket connection for real-time data
     setupWebSocket(tokens) {
+        this.latestCandles = {};
+        this.quoteHistory = {};
         webSocketService.connect(tokens, SYMBOLS, (data) => {
             try {
                 const message = JSON.parse(data.toString());
-                if (message.payload?.epic) {
-                    const candle = message.payload;
-                    // Improved: log every received candle for debugging
-                    // console.log("[WebSocket] Received candle for", candle.epic, candle);
-                    // Store the latest candle for the symbol
-                    const quote = { ...this.latestCandles[candle.epic], ...candle, timestamp: candle.timestamp ?? Date.now() };
-                    if (candle.bid != null) quote.bid = Number(candle.bid);
-                    const ask = candle.ofr ?? candle.offer ?? candle.ask;
-                    if (ask != null) quote.ask = Number(ask);
-                    if (candle.priceType === "bid") quote.bid = candle.c;
-                    if (candle.priceType === "ask") quote.ask = candle.c;
-                    this.latestCandles[candle.epic] = quote;
-                } else {
-                    // Log all other messages for debugging
-                    // console.log("[WebSocket] Message received but no epic:", message);
-                }
+                if (message.destination !== "quote" || message.status !== "OK") return;
+                const { epic, bid, ofr, timestamp } = message.payload ?? {};
+                const quote = { bid: Number(bid), ask: Number(ofr), timestamp: Number(timestamp) };
+                if (!SYMBOLS.includes(epic) || ![quote.bid, quote.ask, quote.timestamp].every(Number.isFinite) ||
+                    quote.bid <= 0 || quote.ask <= quote.bid || quote.timestamp <= 0 ||
+                    Date.now() - quote.timestamp > QUOTES.MAX_AGE_MS || quote.timestamp > Date.now() + QUOTES.MAX_FUTURE_MS) return;
+                const previous = this.latestCandles[epic];
+                if (previous && quote.timestamp <= previous.timestamp) return;
+                this.latestCandles[epic] = quote;
+
+                let samples = this.quoteHistory[epic] ?? [];
+                if (previous && quote.timestamp - previous.timestamp > QUOTES.MAX_AGE_MS) samples = [];
+                samples = samples.filter((sample) => quote.timestamp - sample.time <= STRATEGY.WINDOW_MS);
+                const sample = { time: quote.timestamp, bid: quote.bid, ask: quote.ask };
+                if (samples.length && Math.floor(samples.at(-1).time / STRATEGY.SAMPLE_MS) === Math.floor(sample.time / STRATEGY.SAMPLE_MS)) samples[samples.length - 1] = sample;
+                else samples.push(sample);
+                this.quoteHistory[epic] = samples;
             } catch (error) {
                 console.error("WebSocket message processing error:", error.message);
             }
@@ -85,90 +91,81 @@ class TradingBot {
                 const date = now.toLocaleDateString();
                 const time = now.toLocaleTimeString();
                 console.log(`[${date} ${time}] Running scheduled analysis...`);
-                await this.updateAccountInfo();
                 await this.analyzeAllSymbols();
             } catch (error) {
                 console.error("Analysis interval error:", error);
             } finally {
-                setTimeout(run, interval - (Date.now() % interval));
+                setTimeout(run, Math.min(SCHEDULE.MONITOR_MS, interval - (Date.now() % interval)));
             }
         };
-        setTimeout(run, interval - (Date.now() % interval));
+        run();
     }
 
-    // Update account information and positions
-    async updateAccountInfo() {
-        try {
-            const accountData = await getAccountInfo();
-            if (accountData?.accounts?.[0]?.balance?.balance) {
-                tradingService.setAccountBalance(accountData.accounts[0].balance.balance);
-            } else {
-                throw new Error("Invalid account data structure");
+    startSignalInterval() {
+        const run = async () => {
+            try {
+                const symbols = tradingService.getActiveSymbols();
+                console.log(`\n\n${"=".repeat(70)}\nMARKET SCAN | ${new Date().toISOString()} | ${symbols.length} active pairs\nEvery ${SCHEDULE.SIGNAL_MS / 1000}s | OK / FAIL = entry rules, INFO = context, -- = no data\n${"=".repeat(70)}`);
+                const candidates = symbols.map((symbol) => {
+                    const message = { ...this.latestCandles[symbol], ...this.marketContexts[symbol], symbol, samples: this.quoteHistory[symbol] ?? [] };
+                    return { message, analysis: tradingService.generateSignals(message) };
+                }).sort((a, b) => Number(Boolean(b.analysis.signal)) - Number(Boolean(a.analysis.signal)) ||
+                    (b.analysis.snapshot.score ?? -Infinity) - (a.analysis.snapshot.score ?? -Infinity));
+                for (const { message } of candidates) await tradingService.processPrice(message, MAX_POSITIONS);
+            } catch (error) {
+                console.error("Signal scan failed:", error.message);
+            } finally {
+                setTimeout(run, SCHEDULE.SIGNAL_MS - (Date.now() % SCHEDULE.SIGNAL_MS));
             }
-
-            const positions = await getOpenPositions();
-            if (positions?.positions) {
-                tradingService.setOpenTrades(positions.positions.map((p) => p.market.epic));
-                console.log(`Current open positions: ${positions.positions.length}`);
-            }
-        } catch (error) {
-            console.error("Failed to update account info:", error);
-            throw error;
-        }
+        };
+        setTimeout(run, SCHEDULE.SIGNAL_MS - (Date.now() % SCHEDULE.SIGNAL_MS));
     }
 
     // Get entry-timeframe history
-    async fetchHistoricalData(symbol) {
-        return getHistorical(symbol, TIMEFRAMES.ENTRY, HISTORY.BARS);
+    async fetchHistoricalData(symbol, resolution = TIMEFRAMES.ENTRY) {
+        const [unit, count = 1] = resolution.split("_");
+        const duration = { MINUTE: 60_000, HOUR: 3_600_000, DAY: 86_400_000 }[unit] * Number(count);
+        if (!(duration > 0)) throw new Error(`Unsupported context timeframe: ${resolution}`);
+        const data = await getHistorical(symbol, resolution, HISTORY.BARS);
+        const now = Date.now();
+        const boundary = Math.floor(now / duration) * duration;
+        const bars = data.prices.map((bar) => ({
+            ...bar,
+            timestamp: typeof bar.timestamp === "number" ? bar.timestamp : Date.parse(
+                /(?:Z|[+-]\d{2}:\d{2})$/i.test(bar.timestamp) ? bar.timestamp : `${bar.timestamp}Z`,
+            ),
+        })).filter((bar) => bar.timestamp + duration <= now).sort((a, b) => a.timestamp - b.timestamp);
+        if (bars.length < Math.max(ATR.PERIOD + 1, EMA.ENTRY_SLOW + 1, STRATEGY.LEVEL_LOOKBACK) ||
+            bars.at(-1).timestamp + duration !== boundary || bars.some((bar, i) =>
+                ![bar.open, bar.high, bar.low, bar.close].every((value) => Number.isFinite(value) && value > 0) ||
+                bar.high < Math.max(bar.open, bar.close) || bar.low > Math.min(bar.open, bar.close) ||
+                (i > 0 && bar.timestamp <= bars[i - 1].timestamp))) throw new Error(`Invalid or stale ${resolution} context for ${symbol}`);
+        return { bars, indicators: await calcIndicators(bars), validUntil: boundary + duration };
     }
 
     // Analyze a single symbol
     async analyzeSymbol(symbol) {
         console.log(`Analyzing ${symbol}...`);
 
-        const data = await this.fetchHistoricalData(symbol);
-        const now = Date.now();
-        const prices = data.prices.map((bar) => ({
-            ...bar,
-            timestamp: typeof bar.timestamp === "number" ? bar.timestamp : Date.parse(
-                /(?:Z|[+-]\d{2}:\d{2})$/i.test(bar.timestamp) ? bar.timestamp : `${bar.timestamp}Z`,
-            ),
-        })).filter((bar) => bar.timestamp <= now);
-        const bars = prices.filter((bar) => bar.timestamp + SCHEDULE.ANALYSIS_MS <= now);
-        if (bars.at(-1)?.timestamp + SCHEDULE.ANALYSIS_MS !== Math.floor(now / SCHEDULE.ANALYSIS_MS) * SCHEDULE.ANALYSIS_MS) return;
-
-        // Closed-bar ATR validates the signal; current ATR sets the initial stop.
-        const indicators = {
-            signalAtr: (await calcIndicators(bars)).atr,
-            atr: (await calcIndicators(prices)).atr,
-        };
-
-        // Use the latest real-time candle for bid/ask
-        const latestCandle = this.latestCandles[symbol];
-        if (!latestCandle) {
-            console.log(`[Bot] No latest candle for ${symbol}, skipping analysis.`);
-            return;
-        }
-        await tradingService.processPrice(
-            {
-                ...latestCandle,
-                symbol: symbol,
-                indicators,
-                bars,
-            },
-            MAX_POSITIONS,
-        );
+        const cachedTrend = this.marketContexts[symbol]?.trend;
+        const [entry, trend] = await Promise.all([
+            this.fetchHistoricalData(symbol),
+            cachedTrend?.validUntil > Date.now() ? cachedTrend : this.fetchHistoricalData(symbol, TIMEFRAMES.TREND),
+        ]);
+        this.marketContexts[symbol] = { ...entry, trend };
     }
 
     // Analyze all symbols
     async analyzeAllSymbols() {
         for (const symbol of tradingService.getActiveSymbols()) {
-            if (!this.latestCandles[symbol]) continue; // Only analyze if we have a candle
+            const context = this.marketContexts[symbol];
+            if (context?.validUntil > Date.now() && context.trend.validUntil > Date.now()) continue;
             try {
                 await this.analyzeSymbol(symbol);
             } catch (error) {
                 console.error(`Error analyzing ${symbol}:`, error.message);
             }
+            await new Promise((resolve) => setTimeout(resolve, HISTORY.REQUEST_INTERVAL_MS));
         }
     }
 

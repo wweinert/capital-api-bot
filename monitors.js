@@ -111,7 +111,6 @@ export async function startMonitorOpenTrades(bot, intervalMs = SCHEDULE.MONITOR_
         bot.monitorInProgress = true;
 
         try {
-            await trailingStopCheck();
             await weekendFlatCheck(bot);
             await dailyFlatCheck(bot);
             await maxHoldCheck(bot);
@@ -123,11 +122,11 @@ export async function startMonitorOpenTrades(bot, intervalMs = SCHEDULE.MONITOR_
     }, intervalMs);
 }
 
-export async function trailingStopCheck() {
+export async function trailingStopCheck(positions = null) {
     try {
-        const positions = await getOpenPositions();
+        const current = positions ?? (await getOpenPositions())?.positions ?? [];
 
-        for (const item of positions?.positions || []) {
+        for (const item of current) {
             try {
                 const position = item?.position;
                 const market = item?.market;
@@ -314,6 +313,7 @@ export function logDeals(bot) {
                 if (closing.confirmed && !activeIds.has(dealId)) closingPositions.delete(dealId);
             }
             await monitorProfit(bot, positions);
+            await trailingStopCheck(positions);
 
             for (const dealId of brokerDealIds) {
                 if (!bot.openedBrockerDealIds.includes(dealId)) {

@@ -23,15 +23,15 @@ export const PORTFOLIO = {
 
 export const RISK = {
     PER_TRADE: 0.03,
-    MAX_HOLD_TIME: 4 * 60,
+    MAX_HOLD_TIME: 15,
     DAILY_FORCED_CLOSE_UTC: false,
     DAILY_LAST_ENTRY_MINUTE_UTC: 22 * 60,
     DAILY_CLOSE_MINUTE_UTC: 22 * 60,
     FRIDAY_LAST_ENTRY_HOUR_UTC: 18,
     FRIDAY_CLOSE_HOUR_UTC: 20,
     WEEKEND_FLAT: true,
-    DYNAMIC_TRAIL_MIN_R: 1,
-    DYNAMIC_TRAIL_DISTANCE_R: 0.35,
+    DYNAMIC_TRAIL_MIN_R: 0.25,
+    DYNAMIC_TRAIL_DISTANCE_R: 0.15,
 };
 
 export const TIMEFRAMES = {
@@ -41,12 +41,14 @@ export const TIMEFRAMES = {
 
 export const SCHEDULE = {
     ANALYSIS_MS: 30 * 60 * 1000,
+    SIGNAL_MS: 15 * 1000,
     MONITOR_MS: 60 * 1000,
     POSITIONS_MS: 15 * 1000,
 };
 
 export const HISTORY = {
     BARS: 220,
+    REQUEST_INTERVAL_MS: 500,
 };
 
 export const QUOTES = {
@@ -67,13 +69,36 @@ export const BOLLINGER = { PERIOD: 20, STD_DEV: 2 };
 export const ATR = { PERIOD: 14 };
 
 export const STRATEGY = {
-    ID: "m30_breakout_4",
-    LOOKBACK: 4,
-    MIN_BODY_FRACTION: 0.3,
-    MIN_BODY_ATR: 0.1,
+    ID: "ws_direction_context",
+    WINDOW_MS: 120_000,
+    CONFIRM_MS: 15_000,
+    SAMPLE_MS: 1000,
+    MIN_COVERAGE: 0.75,
+    MIN_SAMPLES: 20,
+    MIN_MOVE_ATR: 0.03,
+    MIN_MOVE_SPREAD: 2,
+    MIN_CONFIRM_SPREAD: 0.5,
+    MIN_SCORE: 2.5,
+    MIN_SCORE_GAP: 1.5,
+    LEVEL_LOOKBACK: 20,
+    MIN_LEVEL_ROOM_ATR: 0.1,
+    RSI_OVERBOUGHT: 70,
+    RSI_OVERSOLD: 30,
+    COOLDOWN_MS: 60_000,
     MAX_SPREAD_ATR: 0.2,
-    STOP_ATR_MULTIPLIER: 2.43,
-    REWARD_RISK: 2.4,
+    STOP_ATR_MULTIPLIER: 0.25,
+    STOP_SPREAD_MULTIPLIER: 4,
+    MAX_ENTRY_DRIFT_ATR: 0.05,
+    REWARD_RISK: 1.2,
+    WEIGHTS: {
+        RECENT: 3,
+        WINDOW: 2,
+        M30: 1,
+        H4: 1,
+        RSI: 0.5,
+        LEVEL: 0.5,
+        BREAKOUT: 0.5,
+    },
 };
 
 export const PROFIT_MONITOR = {

@@ -1,4 +1,4 @@
-import { RISK, PORTFOLIO, STRATEGY, TIMEFRAMES, ATR, SCHEDULE, QUOTES, SESSIONS } from "../config.js";
+import { RISK, PORTFOLIO, STRATEGY, TIMEFRAMES, ATR, QUOTES, SESSIONS } from "../config.js";
 import {
     placePosition,
     updateTrailingStop,
@@ -13,7 +13,6 @@ import {
 class TradingService {
     constructor() {
         this.openTrades = [];
-        this.accountBalance = 0;
         this.profitThresholdReached = false;
         this.symbolMinSizes = {};
         this.virtualBalance = 10000;
@@ -22,9 +21,6 @@ class TradingService {
         this.processingPrice = false;
     }
 
-    setAccountBalance(balance) {
-        this.accountBalance = balance;
-    }
     setOpenTrades(trades) {
         this.openTrades = trades;
     }
@@ -44,14 +40,6 @@ class TradingService {
             return false;
         }
         return true;
-    }
-
-    getSignalTimestampMs(message) {
-        const raw = message?.timestamp || message?.snapshotTimeUTC || message?.snapshotTime || message?.updateTimeUTC || message?.updateTime;
-        const numeric = Number(raw);
-        if (Number.isFinite(numeric) && numeric > 0) return numeric < 1e12 ? numeric * 1000 : numeric;
-        const parsed = raw ? Date.parse(raw) : NaN;
-        return Number.isFinite(parsed) ? parsed : Date.now();
     }
 
     getActiveSymbols(timestampMs = Date.now()) {
@@ -74,10 +62,13 @@ class TradingService {
     async executeTrade(signal, symbol, bid, ask, indicators = {}) {
         console.log(`\n🎯 ${symbol} ${signal.toUpperCase()} signal generated!`);
         const params = await this.calculateTradeParameters(signal, symbol, bid, ask, indicators);
-        if (!params.size) return;
+        if (!params.size) return params.reason ?? "no_trade_size";
+        if (indicators.quoteTime != null && (Date.now() - indicators.quoteTime > QUOTES.MAX_AGE_MS ||
+            !(indicators.contextValidUntil > Date.now()) || !this.getActiveSymbols().includes(symbol))) return "signal_expired_before_order";
         // this.logTradeParameters(signal, params.size, params.stopLossPrice, params.takeProfitPrice, params.stopLossPips);
         try {
-            await this.executePosition(signal, symbol, params);
+            const position = await this.executePosition(signal, symbol, params);
+            return position?.dealReference ? "entry_accepted" : "missing_order_reference";
         } catch (error) {
             console.error(`[TradeExecution] Failed for ${symbol}:`, error.message);
             throw error;
@@ -85,13 +76,31 @@ class TradingService {
     }
 
     async calculateTradeParameters(signal, symbol, bid, ask, indicators = {}) {
-        const price = signal === "buy" ? ask : bid;
         const atr = Number.isFinite(indicators?.atr) && indicators.atr > 0 ? indicators.atr : await this.calculateATR(symbol);
-        const stopLossDistance = STRATEGY.STOP_ATR_MULTIPLIER * atr;
-        const stopLossPrice = signal === "buy" ? price - stopLossDistance : price + stopLossDistance;
+        const market = await getMarketDetails(symbol);
+        const currentBid = Number(market.snapshot?.bid);
+        const currentAsk = Number(market.snapshot?.offer);
+        if (!this.validatePrices(currentBid, currentAsk, symbol) || market.snapshot.marketStatus !== "TRADEABLE") return { size: 0, reason: "market_unavailable" };
+        const spread = Math.max(ask - bid, currentAsk - currentBid);
+        if (!(spread > 0) || spread / atr > STRATEGY.MAX_SPREAD_ATR) return { size: 0, reason: "spread_widened_before_order" };
+        const price = signal === "buy" ? currentAsk : currentBid;
+        const quotedPrice = signal === "buy" ? ask : bid;
+        if (Math.abs(price - quotedPrice) > Math.max(atr * STRATEGY.MAX_ENTRY_DRIFT_ATR, spread)) return { size: 0, reason: "price_moved_before_order" };
+
+        const rule = market.dealingRules.minStopOrProfitDistance;
+        const minimum = rule?.unit === "PERCENTAGE" ? price * Number(rule.value) / 100 : rule?.unit === "POINTS" ? Number(rule.value) : NaN;
+        if (!Number.isFinite(minimum) || minimum < 0) return { size: 0, reason: "invalid_stop_rule" };
+        const decimals = symbol.includes("JPY") ? 3 : 5;
+        const tick = 10 ** -decimals;
+        const distance = Math.max(STRATEGY.STOP_ATR_MULTIPLIER * atr, STRATEGY.STOP_SPREAD_MULTIPLIER * spread, minimum + spread + tick);
+        const rawStop = signal === "buy" ? price - distance : price + distance;
+        const stopLossPrice = Number(((signal === "buy" ? Math.floor(rawStop / tick) : Math.ceil(rawStop / tick)) * tick).toFixed(decimals));
+        const stopLossDistance = Math.abs(price - stopLossPrice);
         const takeProfitDistance = STRATEGY.REWARD_RISK * stopLossDistance;
-        const takeProfitPrice = signal === "buy" ? price + takeProfitDistance : price - takeProfitDistance;
-        const size = await this.positionSize(price, stopLossDistance, symbol);
+        const rawTarget = signal === "buy" ? price + takeProfitDistance : price - takeProfitDistance;
+        const takeProfitPrice = Number(((signal === "buy" ? Math.ceil(rawTarget / tick) : Math.floor(rawTarget / tick)) * tick).toFixed(decimals));
+        if (!(stopLossPrice > 0) || !(takeProfitPrice > 0)) return { size: 0, reason: "invalid_trade_levels" };
+        const size = await this.positionSize(price, stopLossDistance, symbol, market);
         console.log(`[calculateTradeParameters] Size: ${size}`);
 
         // Trailing stop parameters
@@ -191,44 +200,109 @@ class TradingService {
         if (!message || this.processingPrice) return;
         this.processingPrice = true;
         let symbol = null;
+        let signal = null;
+        let reason = "invalid_data";
+        let snapshot = {};
         try {
+            symbol = message.symbol || message.epic;
+            const bid = message.bid;
+            const ask = message.ask;
+            ({ signal, reason, snapshot } = this.generateSignals({ ...message, symbol, bid, ask }));
+            if (bid == null || ask == null) {
+                reason = "waiting_for_quote";
+                return;
+            }
+            if (!this.validatePrices(bid, ask, symbol)) {
+                reason = "invalid_quote";
+                return;
+            }
+            const quoteTime = Number(message.timestamp);
+            if (!Number.isFinite(quoteTime) || Date.now() - quoteTime > QUOTES.MAX_AGE_MS || quoteTime > Date.now() + QUOTES.MAX_FUTURE_MS) {
+                reason = "stale_or_future_quote";
+                return;
+            }
+            if (!signal) return;
+            snapshot.cooldownSec = Math.max(0, (STRATEGY.COOLDOWN_MS - (Date.now() - (this.orderAttempts.get(symbol) ?? 0))) / 1000);
+            if (snapshot.cooldownSec > 0) {
+                reason = "entry_cooldown";
+                return;
+            }
+
+            // Quote scans are local; REST is used only when an actionable entry exists.
             const positions = await getOpenPositions();
             this.setOpenTrades(positions.positions.map((position) => position.market.epic));
-            const candle = message;
-            symbol = candle.symbol || candle.epic;
             console.log(`\n=== Processing ${symbol} ===`);
-            console.log(`[ProcessPrice] Open trades: ${this.openTrades.length}/${maxOpenTrades} | Balance: ${this.accountBalance}€`);
+            console.log(`[ProcessPrice] Open trades: ${this.openTrades.length}/${maxOpenTrades}`);
             if (this.openTrades.length >= maxOpenTrades) {
+                reason = "position_limit";
                 console.log(`[ProcessPrice] Max trades reached. Skipping ${symbol}.`);
                 return;
             }
             if (this.isSymbolTraded(symbol)) {
+                reason = "position_already_open";
                 console.log(`[ProcessPrice] ${symbol} already has an open position.`);
                 return;
             }
-            const bid = candle.bid ?? candle.closePrice?.bid;
-            const ask = candle.ask ?? candle.offer ?? candle.closePrice?.ask;
-            if (!this.validatePrices(bid, ask, symbol)) return;
-            const quoteTime = this.getSignalTimestampMs(message);
-            if (Date.now() - quoteTime > QUOTES.MAX_AGE_MS || quoteTime > Date.now() + QUOTES.MAX_FUTURE_MS) {
-                console.warn(`[ProcessPrice] Stale or future quote for ${symbol}.`);
+            if (Date.now() - quoteTime > QUOTES.MAX_AGE_MS || this.generateSignals({ ...message, symbol, bid, ask }).signal !== signal) {
+                reason = "signal_expired_during_entry_check";
                 return;
             }
-
-            const { signal, reason } = this.generateSignals({ ...candle, symbol, bid, ask });
             console.log(`[Signal] ${symbol}: ${signal ?? reason} (${STRATEGY.ID})`);
-            if (signal) {
-                await this.executeTrade(signal === "buy" ? "sell" : "buy", symbol, bid, ask, candle.indicators || {});
-            }
+            this.orderAttempts.set(symbol, Date.now());
+            reason = await this.executeTrade(signal, symbol, bid, ask, { ...message.indicators, quoteTime, contextValidUntil: Math.min(message.validUntil, message.trend.validUntil) });
         } catch (error) {
+            reason = "entry_check_error";
             console.error(`[ProcessPrice] Error for ${symbol}:`, error.message);
         } finally {
             this.processingPrice = false;
+            this.printMarketSnapshot(symbol, signal, reason, snapshot);
         }
     }
 
-    async positionSize(entryPrice, stopLossDistance, symbol) {
-        const [accountData, market] = await Promise.all([getAccountInfo(), getMarketDetails(symbol)]);
+    printMarketSnapshot(symbol, signal, reason, snapshot = {}) {
+        const c = STRATEGY;
+        const s = snapshot;
+        const number = (value, digits = 3) => Number.isFinite(value) ? value.toFixed(digits) : "--";
+        const candidate = signal?.toUpperCase();
+        const status = reason === "entry_accepted" ? `OPENED ${candidate}` : candidate ? `${candidate} CANDIDATE` : "NO ENTRY";
+        const description = (reason ?? "unknown").replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+        const decimals = symbol?.includes("JPY") ? 3 : 5;
+        const rows = [
+            ["Quote age (s)", s.quoteAgeSec, `<= ${QUOTES.MAX_AGE_MS / 1000}`, s.quoteAgeSec <= QUOTES.MAX_AGE_MS / 1000 && s.quoteAgeSec >= -QUOTES.MAX_FUTURE_MS / 1000],
+            ["Price window (s)", s.windowSec, `>= ${c.WINDOW_MS * c.MIN_COVERAGE / 1000}`, s.windowSec >= c.WINDOW_MS * c.MIN_COVERAGE / 1000, 1],
+            ["Price samples", s.samples, `>= ${c.MIN_SAMPLES}`, s.samples >= c.MIN_SAMPLES, 0],
+            ["Spread / ATR", s.spreadATR, `> 0 and <= ${c.MAX_SPREAD_ATR}`, s.spreadATR > 0 && s.spreadATR <= c.MAX_SPREAD_ATR],
+            ["Move / ATR", s.moveATR, `>= ${c.MIN_MOVE_ATR}`, s.moveATR >= c.MIN_MOVE_ATR],
+            ["Move / spread", s.moveSpread, `>= ${c.MIN_MOVE_SPREAD}`, s.moveSpread >= c.MIN_MOVE_SPREAD],
+            [`Last ${c.CONFIRM_MS / 1000}s / spread`, s.confirmSpread, `>= ${c.MIN_CONFIRM_SPREAD}`, s.confirmSpread >= c.MIN_CONFIRM_SPREAD],
+            ["Direction score", s.score, `>= ${c.MIN_SCORE}`, s.score >= c.MIN_SCORE],
+            ["Score advantage", s.scoreGap, `>= ${c.MIN_SCORE_GAP}`, s.scoreGap >= c.MIN_SCORE_GAP],
+            ["Efficiency (15s)", s.efficiency, "Context", null],
+            ["Price breakout", s.breakout, "Context", null],
+            ["RSI", s.rsi, "Context", null, 2],
+            ["Level room / ATR", s.levelRoomATR, "Context", null],
+        ];
+        if (s.cooldownSec > 0) rows.push(["Entry pause (s)", s.cooldownSec, "0", false, 1]);
+        const lines = rows.map(([label, value, rule, passed, digits]) => {
+            const available = typeof value === "boolean" || Number.isFinite(value);
+            const display = typeof value === "boolean" ? (value ? "YES" : "NO") : number(value, digits);
+            const check = !available ? "--" : rule === "Context" ? "INFO" : passed == null ? "--" : passed ? "OK" : "FAIL";
+            return `  ${label.padEnd(19)} ${display.padStart(10)}  ${rule.padEnd(21)} ${check}`;
+        });
+        console.log([
+            "", `  ${symbol ?? "UNKNOWN"} | ${status} | ${new Date().toISOString().slice(11, 19)} UTC`,
+            `  Reason: ${description}`, `  ${"-".repeat(66)}`,
+            `  Bid ${number(s.bid, decimals)} | Ask ${number(s.ask, decimals)} | ATR ${number(s.atr, decimals)}`,
+            `  Trend: live ${s.momentum ?? "--"} | M30 ${s.m30 ?? "--"} | H4 ${s.h4 ?? "--"}`,
+            `  Historical context: ${s.contextFresh ? "FRESH" : "MISSING / STALE"}`,
+            `  BUY ${number(s.buyScore, 2)} | SELL ${number(s.sellScore, 2)} | ${s.preferredSide ?? "--"} ${s.setup ?? ""}`,
+            "", `  ${"FILTER".padEnd(19)} ${"VALUE".padStart(10)}  ${"REQUIRED".padEnd(21)} CHECK`,
+            ...lines, "",
+        ].join("\n"));
+    }
+
+    async positionSize(entryPrice, stopLossDistance, symbol, marketDetails = null) {
+        const [accountData, market] = await Promise.all([getAccountInfo(), marketDetails ?? getMarketDetails(symbol)]);
         const account = accountData.accounts[0];
         const balance = Number(account.balance.balance);
         const availableMargin = Number(account.balance.available);
@@ -269,28 +343,83 @@ class TradingService {
         return symbol.includes("JPY") ? 0.01 : 0.0001;
     }
 
-    generateSignals({ symbol, bars, bid, ask, indicators } = {}) {
-        if (!this.getActiveSymbols().includes(symbol)) return { signal: null, reason: "inactive_session" };
-        const atr = indicators?.signalAtr;
-        if (!this.validatePrices(bid, ask, symbol) || !Number.isFinite(atr) || atr <= 0 || !Array.isArray(bars) || bars.length < Math.max(STRATEGY.LOOKBACK + 1, ATR.PERIOD + 1)) {
-            return { signal: null, reason: "invalid_data" };
+    generateSignals({ symbol, bars, bid, ask, timestamp, indicators, trend, validUntil, samples } = {}) {
+        const c = STRATEGY;
+        const now = Date.now();
+        const atr = indicators?.atr;
+        const [m30, h4] = [indicators, trend?.indicators].map((data) =>
+            [data?.ema9, data?.ema21].every(Number.isFinite) ? Math.sign(data.ema9 - data.ema21) : null);
+        const window = (Array.isArray(samples) ? samples : []).filter((sample) => now - sample.time <= c.WINDOW_MS);
+        const snapshot = {
+            bid: bid ?? null, ask: ask ?? null, quoteAgeSec: (now - Number(timestamp)) / 1000,
+            m30: m30 == null ? "MISSING" : m30 > 0 ? "UP" : m30 < 0 ? "DOWN" : "FLAT",
+            h4: h4 == null ? "MISSING" : h4 > 0 ? "UP" : h4 < 0 ? "DOWN" : "FLAT",
+            rsi: indicators?.rsi ?? null, atr: atr ?? null,
+            contextFresh: validUntil > now && trend?.validUntil > now,
+            spreadATR: (ask - bid) / atr, samples: window.length,
+            windowSec: window.length > 1 ? (window.at(-1).time - window[0].time) / 1000 : 0,
+            momentum: null, moveATR: null, moveSpread: null, efficiency: null, confirmSpread: null,
+            breakout: null, levelRoomATR: null, buyScore: null, sellScore: null, score: null, scoreGap: null,
+        };
+        if (!this.getActiveSymbols().includes(symbol)) return { signal: null, reason: "inactive_session", snapshot };
+        if (!snapshot.contextFresh || ![atr, indicators?.rsi, m30, h4].every(Number.isFinite) ||
+            atr <= 0 || !Array.isArray(bars) || bars.length < c.LEVEL_LOOKBACK) return { signal: null, reason: "missing_or_stale_context", snapshot };
+        const spread = ask - bid;
+        if (!this.validatePrices(bid, ask, symbol) || spread <= 0 || spread / atr > c.MAX_SPREAD_ATR) return { signal: null, reason: "wide_spread", snapshot };
+        if (window.length < c.MIN_SAMPLES || window.some((sample, i) =>
+            ![sample.time, sample.bid, sample.ask].every(Number.isFinite) || sample.bid <= 0 || sample.ask < sample.bid ||
+            sample.time > now + QUOTES.MAX_FUTURE_MS || (i > 0 && (sample.time <= window[i - 1].time || sample.time - window[i - 1].time > QUOTES.MAX_AGE_MS)))) return { signal: null, reason: "warming_up_or_feed_gap", snapshot };
+        const first = window[0];
+        const last = window.at(-1);
+        const previous = window.filter((sample) => sample.time <= last.time - c.CONFIRM_MS);
+        if (snapshot.windowSec * 1000 < c.WINDOW_MS * c.MIN_COVERAGE || now - last.time > QUOTES.MAX_AGE_MS ||
+            previous.length < 2 || last.bid !== bid || last.ask !== ask) return { signal: null, reason: "incomplete_price_window", snapshot };
+        const levels = bars.slice(-c.LEVEL_LOOKBACK);
+        if (levels.some((bar) => ![bar?.high, bar?.low].every((value) => Number.isFinite(value) && value > 0))) return { signal: null, reason: "invalid_levels", snapshot };
+
+        // One price per confirmation interval keeps tick noise out of the path length.
+        const steps = [];
+        for (const sample of window) {
+            const bucket = Math.floor(sample.time / c.CONFIRM_MS);
+            const point = { bucket, mid: (sample.bid + sample.ask) / 2 };
+            if (steps.at(-1)?.bucket === bucket) steps[steps.length - 1] = point;
+            else steps.push(point);
         }
-        const last = bars.at(-1);
-        const boundary = Math.floor(Date.now() / SCHEDULE.ANALYSIS_MS) * SCHEDULE.ANALYSIS_MS;
-        if (last.timestamp + SCHEDULE.ANALYSIS_MS !== boundary) return { signal: null, reason: "unclosed_or_stale_bar" };
-        const window = bars.slice(-STRATEGY.LOOKBACK - 1);
-        if (window.some((bar) => ![bar.open, bar.high, bar.low, bar.close].every((value) => Number.isFinite(value) && value > 0) || bar.high < Math.max(bar.open, bar.close) || bar.low > Math.min(bar.open, bar.close))) {
-            return { signal: null, reason: "invalid_bars" };
-        }
-        const body = Math.abs(last.close - last.open);
-        const range = last.high - last.low;
-        if (!(range > 0) || body / range < STRATEGY.MIN_BODY_FRACTION || body / atr < STRATEGY.MIN_BODY_ATR || (ask - bid) / atr > STRATEGY.MAX_SPREAD_ATR) {
-            return { signal: null, reason: "weak_move_or_wide_spread" };
-        }
-        const previous = window.slice(0, -1);
-        const buy = last.close > last.open && last.close > Math.max(...previous.map((bar) => bar.high));
-        const sell = last.close < last.open && last.close < Math.min(...previous.map((bar) => bar.low));
-        return { signal: buy ? "buy" : sell ? "sell" : null, reason: "breakout" };
+        const move = (last.bid + last.ask - first.bid - first.ask) / 2;
+        const distance = steps.reduce((sum, point, i) => sum + Math.abs(point.mid - (i > 0 ? steps[i - 1].mid : (first.bid + first.ask) / 2)), 0);
+        const efficiency = distance > 0 ? Math.max(-1, Math.min(1, move / distance)) : 0;
+        const anchor = previous.at(-1);
+        const recent = (last.bid + last.ask - anchor.bid - anchor.ask) / 2;
+        snapshot.momentum = recent > 0 ? "UP" : recent < 0 ? "DOWN" : "FLAT";
+        snapshot.efficiency = Math.abs(efficiency);
+        const w = c.WEIGHTS;
+        const sides = [1, -1].map((direction) => {
+            const movement = Math.min(direction * (last.bid - first.bid), direction * (last.ask - first.ask));
+            const confirmation = Math.min(direction * (last.bid - anchor.bid), direction * (last.ask - anchor.ask));
+            const breakout = direction > 0 ? bid > Math.max(...previous.map((sample) => sample.ask)) : ask < Math.min(...previous.map((sample) => sample.bid));
+            const ahead = levels.map((bar) => direction > 0 ? bar.high - ask : bid - bar.low).filter((value) => value >= 0);
+            const room = ahead.length ? Math.min(...ahead) / atr : null;
+            const score = direction * (w.RECENT * Math.max(-1, Math.min(1, recent / (spread * c.MIN_CONFIRM_SPREAD))) +
+                w.WINDOW * efficiency + w.M30 * m30 + w.H4 * h4 + w.RSI * Math.max(-1, Math.min(1, (indicators.rsi - 50) / 50))) +
+                w.BREAKOUT * Number(breakout) + w.LEVEL * (room == null || room >= c.MIN_LEVEL_ROOM_ATR ? 1 : -1);
+            return { direction, movement, confirmation, breakout, room, score };
+        }).sort((a, b) => b.score - a.score);
+        const best = sides[0];
+        snapshot.buyScore = sides.find((side) => side.direction === 1).score;
+        snapshot.sellScore = sides.find((side) => side.direction === -1).score;
+        snapshot.score = best.score;
+        snapshot.scoreGap = best.score - sides[1].score;
+        snapshot.preferredSide = best.direction > 0 ? "BUY" : "SELL";
+        snapshot.moveATR = best.movement / atr;
+        snapshot.moveSpread = best.movement / spread;
+        snapshot.confirmSpread = best.confirmation / spread;
+        snapshot.breakout = best.breakout;
+        snapshot.levelRoomATR = best.room;
+        snapshot.setup = best.direction === h4 ? (best.direction === m30 ? "TREND" : "REBOUND") : "COUNTERTREND";
+        if (best.movement < Math.max(atr * c.MIN_MOVE_ATR, spread * c.MIN_MOVE_SPREAD) ||
+            best.confirmation < spread * c.MIN_CONFIRM_SPREAD) return { signal: null, reason: "move_too_small_or_not_confirmed", snapshot };
+        if (best.score < c.MIN_SCORE || snapshot.scoreGap < c.MIN_SCORE_GAP) return { signal: null, reason: "no_clear_directional_edge", snapshot };
+        return { signal: best.direction > 0 ? "buy" : "sell", reason: "directional_edge", snapshot };
     }
 
     async updateTrailingStopIfNeeded(position) {
